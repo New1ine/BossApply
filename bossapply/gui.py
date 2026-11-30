@@ -191,21 +191,22 @@ class CompactIndexChips(ctk.CTkFrame):
     """Single-row circular index chips (sorted ascending) with on-demand '+' inline adder."""
 
     def __init__(self, parent, on_change=None):
-        super().__init__(parent, fg_color="transparent")
+        super().__init__(parent, fg_color="transparent", height=30)
         self.on_change = on_change
         self._items = []
         self._adding = False
 
-        self.chips_row = ctk.CTkFrame(self, fg_color="transparent")
+        # Use a plain tk.Frame so it shrinks tightly to chip width instead of CTkFrame's 200px default.
+        self.chips_row = tk.Frame(self, bg=WHITE, height=28)
         self.chips_row.pack(side="left")
 
         self.add_toggle = ctk.CTkButton(
             self, text="+", width=28, height=28, corner_radius=14,
             fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._open_add)
-        self.add_toggle.pack(side="left", padx=(4, 0))
+        self.add_toggle.pack(side="left", padx=(2, 0))
 
-        self.add_box = ctk.CTkFrame(self, fg_color="transparent")
+        self.add_box = tk.Frame(self, bg=WHITE, height=28)
         self.add_entry = ctk.CTkEntry(
             self.add_box, width=52, height=28, corner_radius=8,
             border_color=BORDER, fg_color=WHITE, text_color=TEXT, placeholder_text="序号")
