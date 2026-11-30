@@ -386,6 +386,7 @@ class Desktop(ctk.CTk):
         self._loading = True
         self._autosave_id = None
         self._qr_refresh_id = None
+        self._qr_cancel = None
         self._component_status = None  # None | 'missing' | 'outdated' | 'latest'
         self._automatic_reader_device = None
         self._last_log_count = 0
@@ -680,52 +681,53 @@ class Desktop(ctk.CTk):
         self.logs.configure(state="disabled")
 
     def _build_system_page(self, content):
-        # --- Card A: WiFi 无线调试（紧凑布局；默认直出二维码自动刷新；6 格验证码式配对码） ---
+        # --- Card A: WiFi 无线调试（左：扫码二维码自动刷新；右：配对码与主页连接，一栏并列） ---
         wifi_card = self._card(content)
-        self._header(wifi_card, "WiFi 无线调试")
-        self.wifi_tabs = ctk.CTkTabview(wifi_card, fg_color="transparent", height=185,
-                                        command=self._wifi_tab_changed,
-                                        segmented_button_fg_color="#F2F5FA",
-                                        segmented_button_unselected_color="#F2F5FA",
-                                        segmented_button_unselected_hover_color="#EBF0F9",
-                                        segmented_button_selected_color="#DAE7FF",
-                                        segmented_button_selected_hover_color="#D0E1FC", text_color=TEXT)
-        self.wifi_tabs.pack(fill="x", padx=14, pady=(0, 10))
-        qr_tab = self.wifi_tabs.add("扫码配对")
-        manual_tab = self.wifi_tabs.add("配对码配对")
-        self.wifi_tabs.set("扫码配对")
+        wifi_top = ctk.CTkFrame(wifi_card, fg_color="transparent")
+        wifi_top.pack(fill="x", padx=18, pady=(14, 8))
+        ctk.CTkLabel(wifi_top, text="WiFi 无线调试", font=ctk.CTkFont(size=15, weight="bold"),
+                     text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(wifi_top, text="安卓 11+ 同 WiFi 开启无线调试，扫码或输入配对码任选其一",
+                     font=ctk.CTkFont(size=12), text_color=MUTED).pack(side="right")
 
-        qr_body = ctk.CTkFrame(qr_tab, fg_color="transparent")
-        qr_body.pack(fill="x", pady=(2, 0))
-        self.qr_area = ctk.CTkFrame(qr_body, fg_color="transparent")
+        wifi_body = ctk.CTkFrame(wifi_card, fg_color="transparent")
+        wifi_body.pack(fill="x", padx=18, pady=(0, 14))
+
+        # Left column: QR code (always displayed & auto-refreshed when on 系统设置)
+        qr_col = ctk.CTkFrame(wifi_body, fg_color="#F5F7FB", corner_radius=10,
+                              border_width=1, border_color=BORDER, width=168, height=168)
+        qr_col.pack(side="left", padx=(0, 16), anchor="n")
+        qr_col.pack_propagate(False)
+        self.qr_area = ctk.CTkFrame(qr_col, fg_color="transparent")
         self.qr_image_label = tk.Label(self.qr_area, bg="white", borderwidth=0)
-        self.qr_image_label.pack(side="left", padx=(0, 16))
-        qr_tips = ctk.CTkFrame(qr_body, fg_color="transparent")
-        qr_tips.pack(side="left", fill="both", expand=True, pady=8)
-        ctk.CTkLabel(qr_tips, text="安卓 11+ 与电脑连同一 WiFi", text_color=TEXT,
-                     font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(anchor="w", pady=(0, 4))
-        ctk.CTkLabel(qr_tips, text="打开手机「无线调试 → 扫码配对设备」\n直接扫描左侧二维码即可自动连接（失效自动刷新）。",
-                     text_color=MUTED, font=ctk.CTkFont(size=12), justify="left", anchor="w").pack(anchor="w")
+        self.qr_image_label.pack(pady=(8, 4))
+        ctk.CTkLabel(self.qr_area, text="扫码配对", text_color=MUTED,
+                     font=ctk.CTkFont(size=12)).pack()
+        self.qr_area.pack(expand=True)
 
-        pair_row = ctk.CTkFrame(manual_tab, fg_color="transparent")
-        pair_row.pack(fill="x", pady=(2, 8))
-        self.pair_address = self._entry(pair_row, "配对弹窗 IP:端口", width=185, expand=False,
+        # Right column: Pairing code & direct IP connect
+        manual_col = ctk.CTkFrame(wifi_body, fg_color="transparent")
+        manual_col.pack(side="left", fill="both", expand=True)
+
+        pair_row = ctk.CTkFrame(manual_col, fg_color="transparent")
+        pair_row.pack(fill="x", pady=(0, 10))
+        self.pair_address = self._entry(pair_row, "配对弹窗 IP:端口", width=165, expand=False,
                                         placeholder="192.168.1.5:37215")
         pin_box = ctk.CTkFrame(pair_row, fg_color="transparent")
         pin_box.pack(side="left", padx=(0, 10))
         ctk.CTkLabel(pin_box, text="6 位配对码", text_color=MUTED, font=ctk.CTkFont(size=12)).pack(anchor="w", pady=(0, 3))
         self.pair_code = CodePinInput(pin_box, digits=6, on_submit=self.pair_wifi)
         self.pair_code.pack(anchor="w")
-        self.pair_btn = ctk.CTkButton(pair_row, text="开始配对", width=88, height=34,
+        self.pair_btn = ctk.CTkButton(pair_row, text="开始配对", width=84, height=34,
                                       command=self.pair_wifi)
         self.pair_btn.pack(side="left", pady=(19, 0))
 
-        wifi_row = ctk.CTkFrame(manual_tab, fg_color="transparent")
+        wifi_row = ctk.CTkFrame(manual_col, fg_color="transparent")
         wifi_row.pack(fill="x", pady=(0, 2))
-        self.wifi_address = self._entry(wifi_row, "无线调试主页 IP:端口（自动连接失败时填写）",
+        self.wifi_address = self._entry(wifi_row, "主页 IP:端口（自动连接失败时填写）",
                                         width=240, expand=False, placeholder="192.168.1.5:41234",
                                         on_return=self.connect_wifi)
-        self.wifi_connect_btn = ctk.CTkButton(wifi_row, text="连接手机", width=88, height=34,
+        self.wifi_connect_btn = ctk.CTkButton(wifi_row, text="连接手机", width=84, height=34,
                                               command=self.connect_wifi)
         self.wifi_connect_btn.pack(side="left", pady=(19, 0))
 
@@ -764,20 +766,10 @@ class Desktop(ctk.CTk):
         self.port = self._entry(adb_fields, "ADB 端口（0 = 自动）", autosave=True)
         self.adb_path = self._entry(adb_fields, "ADB 路径（auto = 自动查找）", autosave=True)
 
-    def _wifi_tab_changed(self):
-        selected = self.wifi_tabs.get()
-        if selected == "扫码配对":
-            self._maybe_start_qr()
-        else:
-            self._cancel_qr_refresh()
-            if self.device_operation == 'qr':
-                self.cancel_qr_pairing()
-
     def _maybe_start_qr(self):
-        if (self.closing or self.active_tab.get() != "系统设置"
-                or self.wifi_tabs.get() != "扫码配对"):
+        if self.closing or self.active_tab.get() != "系统设置":
             return
-        if self.device_operation is None and not CONTROLLER.snapshot()['running']:
+        if self._qr_cancel is None and self.device_operation is None and not CONTROLLER.snapshot()['running']:
             self.start_qr_pairing(silent_error=True)
 
     def _cancel_qr_refresh(self):
@@ -840,9 +832,7 @@ class Desktop(ctk.CTk):
         if tab_name not in self._pages:
             return
         if tab_name != "系统设置":
-            self._cancel_qr_refresh()
-            if self.device_operation == 'qr':
-                self.cancel_qr_pairing()
+            self.cancel_qr_pairing()
         if tab_name == "AI 服务与模型":
             try:
                 panel = self._ensure_setup_panel()
@@ -860,7 +850,7 @@ class Desktop(ctk.CTk):
                 page.pack_forget()
         if tab_name == NAV_TABS[0]:
             self._model_label()
-        elif tab_name == "系统设置" and self.wifi_tabs.get() == "扫码配对":
+        elif tab_name == "系统设置":
             self._maybe_start_qr()
 
     def _update_today_success(self, count):
@@ -1054,19 +1044,23 @@ class Desktop(ctk.CTk):
 
     def _update_controls(self, state):
         busy = self.closing or self.device_operation is not None or state['running']
+        task_busy = self.closing or state['running']
         can_resume = not busy and state['can_resume']
         probe_ready = not busy and self.device_menu.get() in self.device_choices
-        controls = (busy, self.device_operation, state['running'], state['stopping'], can_resume, probe_ready)
+        controls = (busy, task_busy, self.device_operation, state['running'],
+                    state['stopping'], can_resume, probe_ready, self._component_status)
         if controls == self._last_controls:
             return
         self._last_controls = controls
-        mode = 'disabled' if busy else 'normal'
-        self.scan_btn.configure(state=mode, text="检测中…" if self.device_operation == 'scan' else "检测设备")
-        for control in (self.device_menu, self.pair_btn, self.wifi_connect_btn,
-                        self.start_btn, self.mode_menu, self.setup_button):
-            control.configure(state=mode)
+        device_mode = 'disabled' if busy else 'normal'
+        task_mode = 'disabled' if task_busy else 'normal'
+        self.scan_btn.configure(state=device_mode, text="检测中…" if self.device_operation == 'scan' else "检测设备")
+        for control in (self.device_menu, self.pair_btn, self.wifi_connect_btn, self.start_btn):
+            control.configure(state=device_mode)
+        for control in (self.mode_menu, self.setup_button):
+            control.configure(state=task_mode)
         if self.setup_panel is not None:
-            self.setup_panel.set_controls_enabled(not busy)
+            self.setup_panel.set_controls_enabled(not task_busy)
         self.resume_btn.configure(state='normal' if can_resume else 'disabled')
         self.stop_btn.configure(state='normal' if state['running'] and not state['stopping'] else 'disabled')
         for kind, control in self.probe_actions.items():
@@ -1082,6 +1076,7 @@ class Desktop(ctk.CTk):
         state = CONTROLLER.snapshot()
         if self.closing or self.device_operation is not None or state['running']:
             return False
+        self.cancel_qr_pairing()
         cancelled = threading.Event()
         source = self._device_source(cfg)
         self.device_cancel = cancelled
@@ -1146,9 +1141,8 @@ class Desktop(ctk.CTk):
         self._start_device_job(kind, cfg, status, job)
 
     def start_qr_pairing(self, *, silent_error=False):
-        self._cancel_qr_refresh()
-        if self.device_operation == 'qr':
-            self.device_cancel.set()
+        self.cancel_qr_pairing()
+        if self.closing or self.device_operation is not None or CONTROLLER.snapshot()['running']:
             return
         try:
             cfg = self._device_config()
@@ -1163,23 +1157,34 @@ class Desktop(ctk.CTk):
                 messagebox.showwarning("扫码配对", str(err), parent=self)
             return
 
-        def job(adb, cancelled):
-            endpoint = adb.pair_wifi_qr(name, password, cancelled)
-            return self._paired_result(adb, endpoint)
+        cancelled = threading.Event()
+        source = self._device_source(cfg)
+        self._qr_cancel = cancelled
+        self.qr_image = qr_image
+        self.qr_image_label.configure(image=self.qr_image)
 
-        if self._start_device_job('qr', cfg, "等待手机扫描二维码…", job):
-            self.qr_image = qr_image
-            self.qr_image_label.configure(image=self.qr_image)
-            self.qr_area.pack(side="left")
+        def run():
+            try:
+                adb = AdbClient(cfg, stopped=cancelled)
+                endpoint = adb.pair_wifi_qr(name, password, cancelled)
+                result = self._paired_result(adb, endpoint)
+            except Exception as err:
+                self.events.put(('qr', source, cancelled, err))
+            else:
+                self.events.put(('qr', source, (cancelled, result), None))
+
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError:
+            self._qr_cancel = None
 
     def cancel_qr_pairing(self):
         self._cancel_qr_refresh()
-        if self.device_operation == 'qr':
-            self.device_cancel.set()
-            self._hide_qr()
+        if self._qr_cancel is not None:
+            self._qr_cancel.set()
+            self._qr_cancel = None
 
     def _hide_qr(self):
-        self.qr_area.pack_forget()
         self.qr_image_label.configure(image='')
         self.qr_image = None
 
@@ -1367,13 +1372,27 @@ class Desktop(ctk.CTk):
             self._update_probe_buttons()
 
     def _handle_device_result(self, kind, source, result, error):
-        cancelled = self.device_cancel.is_set()
-        self.device_cancel = None
-        self.device_operation = None
         if kind == 'qr':
-            self._hide_qr()
-        if self.closing:
-            return
+            if error is not None:
+                token = result
+                cancelled = token.is_set()
+            else:
+                token, result = result
+                cancelled = token.is_set()
+            if self._qr_cancel is token:
+                self._qr_cancel = None
+            if self.closing or cancelled:
+                return
+            if error is not None:
+                if self.active_tab.get() == "系统设置":
+                    self._qr_refresh_id = self.after(1500, self._maybe_start_qr)
+                return
+        else:
+            cancelled = self.device_cancel.is_set()
+            self.device_cancel = None
+            self.device_operation = None
+            if self.closing:
+                return
         if kind == 'probe_check':
             if error is not None:
                 self._component_status = None
@@ -1406,10 +1425,6 @@ class Desktop(ctk.CTk):
         if error is not None:
             if kind == 'scan':
                 self._show_devices(None, {}, None)
-            if kind == 'qr' and self.active_tab.get() == "系统设置" and self.wifi_tabs.get() == "扫码配对":
-                self._set_status("扫码超时，正在刷新二维码…")
-                self._qr_refresh_id = self.after(1500, self._maybe_start_qr)
-                return
             title = {'scan': "ADB 检测", 'qr': "扫码配对", 'pair': "WiFi 配对", 'connect': "WiFi 连接"}[kind]
             self._set_status(f"{title}失败", "#C24141")
             messagebox.showwarning(title, str(error), parent=self)
@@ -1431,8 +1446,6 @@ class Desktop(ctk.CTk):
 
         serial, port, warning = result
         if serial is None:
-            if kind == 'qr':
-                self.wifi_tabs.set("配对码配对")
             self._set_status("已配对，请用主页 IP:端口连接")
             if warning:
                 messagebox.showwarning("WiFi 自动连接未完成", warning, parent=self)
@@ -1526,7 +1539,7 @@ class Desktop(ctk.CTk):
 
     def _close(self):
         self.closing = True
-        self._cancel_qr_refresh()
+        self.cancel_qr_pairing()
         if self._autosave_id is not None:
             try:
                 self.after_cancel(self._autosave_id)
