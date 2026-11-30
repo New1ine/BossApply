@@ -17,8 +17,10 @@ PACKAGE = 'com.bossapply.uiprobe'
 RUNNER = f'{PACKAGE}/.ProbeInstrumentation'
 APK_NAME = 'BossApplyUiProbe.apk'
 READER_VERSION = 8
+DETAIL_EXPANSION_VERSION = 9
 COMMAND_GESTURE_VERSION = 8
 GESTURE_ENGINE_VERSION = 1
+LATEST_VERSION = max(READER_VERSION, DETAIL_EXPANSION_VERSION)
 STARTUP_TIMEOUT = 12
 
 
@@ -50,6 +52,14 @@ def _installed_version(adb):
 
 def component_available(adb):
     return (_installed_version(adb) or 0) >= READER_VERSION
+
+
+def component_status(adb):
+    """Return 'missing', 'outdated', or 'latest' against the bundled APK version."""
+    version = _installed_version(adb)
+    if version is None:
+        return 'missing'
+    return 'latest' if version >= LATEST_VERSION else 'outdated'
 
 
 def command_gesture_path(adb):
@@ -101,6 +111,7 @@ class ComponentReader:
         self._connection = None
         self._runner = None
         self._request_lock = threading.Lock()
+        self.supports_detail_expansion = False
 
     def __enter__(self):
         version = _installed_version(self.adb)
@@ -108,6 +119,7 @@ class ComponentReader:
             raise RuntimeError('所选手机尚未安装组件，请安装组件或选用 ADB 命令')
         if version < READER_VERSION:
             raise RuntimeError('手机上的组件版本过旧，请从电脑端重新点击「安装组件」更新')
+        self.supports_detail_expansion = version >= DETAIL_EXPANSION_VERSION
         self._transport = {'path': self.adb.path, 'serial': self.adb.serial, 'port': self.adb.port}
         self._socket_name = f'bossapply-ui-{secrets.token_hex(16)}'
         self._token = secrets.token_hex(16)
@@ -247,6 +259,30 @@ class ComponentReader:
             raise
         except (OSError, TimeoutError, ValueError, UiDumpError) as exc:
             raise RuntimeError('手机组件滑动结果未能确认，请检查手机界面后继续；本次动作不会自动重试') from exc
+
+    def expand_job_description(self, title, body, *, timeout=10):
+        if not self.supports_detail_expansion:
+            return {'ok': False, 'reason': 'component_upgrade_required'}
+        title_bytes, body_bytes = title.encode('utf-8'), body.encode('utf-8')
+        if (not title_bytes or len(title_bytes) > 4096 or not body_bytes
+                or len(body_bytes) > self.adb.MAX_UI_DUMP_BYTES or not body.endswith('查看更多')):
+            raise ValueError('无效的正文展开目标')
+        packet = (b'E' + struct.pack('!I', len(title_bytes)) + title_bytes
+                  + struct.pack('!I', len(body_bytes)) + body_bytes)
+        try:
+            status, payload = self._exchange(packet, timeout, 4096)
+            if status != 0:
+                raise RuntimeError('正文展开目标未确认：' + payload.decode('utf-8', errors='replace'))
+            result = json.loads(payload)
+            if (not isinstance(result, dict) or type(result.get('ok')) is not bool
+                    or (result['ok'] and result.get('method') not in ('clickable_span', 'character_bounds'))
+                    or (not result['ok'] and result.get('reason') not in ('not_visible', 'unsupported'))):
+                raise ValueError('invalid expansion acknowledgement')
+            return result
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, UiDumpError) as exc:
+            raise RuntimeError('正文展开结果未确认；不会重复点击') from exc
 
     def _close(self):
         self.adb.ui_reader = None

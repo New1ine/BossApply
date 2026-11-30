@@ -13,9 +13,14 @@ from pathlib import Path
 
 from . import PROJECT_ROOT
 from .delivery_stats import DailyDeliveryStats, DeliveryStatsError
+from .job_rules import JobRuleSettings, normalize_rule_settings
 from .engine.adb_client import AdbClient
 from .engine.ui_probe import ComponentReader
 from .engine.workflow import TIMING_DEFAULTS, DeliveryCheckpoint, Workflow
+from .engine.job_filters import DEFAULT_FILTERS, normalize_filters
+from .analysis.settings import DEFAULT_ANALYSIS, normalize_analysis
+from .setup.config import DEFAULT_SETUP, normalize_setup
+from .diagnostics import Records
 
 BASE_DIR = (
     Path(os.environ.get("APPDATA") or Path.home()) / "BossApply"
@@ -30,15 +35,10 @@ DEFAULTS = {
     'timing': TIMING_DEFAULTS.copy(),
     'actions': {'image': False, 'quick_phrase': False},
     'image': {'album': 'My Documents', 'indices': [1], 'original': True},
-    'filters': {
-        'exclude_enabled': False, 'exclude_keywords': [],
-        'include_enabled': False, 'include_keywords': [],
-        'require_exclude_enabled': False, 'require_exclude_keywords': [],
-        'require_include_enabled': False, 'require_include_keywords': [],
-        'min_daily_salary': 100.0, 'min_monthly_salary_k': 3.0,
-        'max_daily_salary': None, 'max_monthly_salary_k': None,
-        'allow_negotiable_salary': True,
-    },
+    'ai': JobRuleSettings().to_dict(),
+    'analysis': copy.deepcopy(DEFAULT_ANALYSIS),
+    'setup': copy.deepcopy(DEFAULT_SETUP),
+    'filters': copy.deepcopy(DEFAULT_FILTERS),
 }
 LOG_LIMIT = 120
 
@@ -146,39 +146,10 @@ def normalize_config(data):
         for index in (indices or DEFAULTS['image']['indices'])
     ))
 
-    filters = cfg['filters']
-    filters['allow_negotiable_salary'] = _boolean(filters['allow_negotiable_salary'], '允许面议')
-    for kind, field in (
-        ('exclude', '岗位名称反向筛选'), ('include', '岗位名称正向筛选'),
-        ('require_exclude', '岗位要求反向筛选'), ('require_include', '岗位要求正向筛选'),
-    ):
-        enabled_key, keywords_key = f'{kind}_enabled', f'{kind}_keywords'
-        filters[enabled_key] = _boolean(filters[enabled_key], field)
-        keywords = filters[keywords_key]
-        if not isinstance(keywords, list):
-            raise ValueError(f'{field}关键词必须是文本列表')
-        unique = {}
-        for keyword in keywords:
-            keyword = _text(keyword, f'{field}关键词')
-            if keyword:
-                unique.setdefault(keyword.casefold(), keyword)
-        filters[keywords_key] = list(unique.values())
-    for key, field in (
-        ('min_daily_salary', '最低日薪'), ('min_monthly_salary_k', '最低月薪'),
-        ('max_daily_salary', '最高日薪'), ('max_monthly_salary_k', '最高月薪'),
-    ):
-        value = filters[key]
-        if value is None or (isinstance(value, str) and not value.strip()):
-            filters[key] = None
-        else:
-            filters[key] = _number(value, float, field, lambda n: n > 0)
-    for minimum_key, maximum_key, label in (
-        ('min_daily_salary', 'max_daily_salary', '日薪'),
-        ('min_monthly_salary_k', 'max_monthly_salary_k', '月薪'),
-    ):
-        minimum, maximum = filters[minimum_key], filters[maximum_key]
-        if minimum is not None and maximum is not None and minimum > maximum:
-            raise ValueError(f'最高{label}不能低于最低{label}')
+    cfg['filters'] = normalize_filters(cfg['filters'])
+    cfg['ai'] = normalize_rule_settings(cfg['ai'])
+    cfg['analysis'] = normalize_analysis(cfg['analysis'])
+    cfg['setup'] = normalize_setup(cfg['setup'])
     return cfg
 
 
@@ -213,6 +184,8 @@ class _DeliveryTask:
     config: dict
     checkpoint: DeliveryCheckpoint = field(default_factory=DeliveryCheckpoint)
     device: tuple[str, int] | None = None
+    analysis: dict = field(default_factory=dict)
+    records: Records | None = None
 
 
 class Controller:
@@ -221,12 +194,14 @@ class Controller:
         self.stop_event = threading.Event()
         self.thread = None
         self.task = None
+        self.analysis_runtime = None
         self.state = self._new_state()
         self.delivery_stats = DailyDeliveryStats(DELIVERY_STATS_PATH)
 
     @staticmethod
     def _new_state(limit=0):
         return dict(running=bool(limit), stopping=False, done=0, limit=limit,
+                    mode='delivery', checked=0, analysis_counts={},
                     can_resume=False,
                     logs=deque(maxlen=LOG_LIMIT), log_count=0, device='',
                     result='running' if limit else 'idle')
@@ -234,6 +209,12 @@ class Controller:
     def snapshot(self):
         with self.lock:
             state = {**self.state, 'logs': list(self.state['logs'])}
+            state['resume_settings'] = None
+            if self.state['can_resume'] and self.task is not None:
+                ai = self.task.config['ai']
+                state['resume_settings'] = {
+                    'pass_threshold': ai['scoring']['pass_threshold'] if ai['enabled'] else None,
+                }
         try:
             state['today_success'] = self.delivery_stats.count_today()
         except DeliveryStatsError:
@@ -252,6 +233,8 @@ class Controller:
 
     def progress(self, n, title):
         with self.lock:
+            if self.state.get('mode') == 'analysis':
+                return
             count = n - self.state['done']
             if count <= 0:
                 return
@@ -263,8 +246,24 @@ class Controller:
 
     def _run(self, task, resuming):
         result = 'complete'
+        analysis_mode = task.config['ai']['enabled']
+        auto_apply = analysis_mode and task.config['ai']['auto_apply']
+        records = None
         try:
-            self.delivery_stats.prepare()
+            import uuid
+            directory = task.analysis.setdefault('directory', str(BASE_DIR / 'analysis-records' / uuid.uuid4().hex))
+            with self.lock:
+                self.state['records_directory'] = directory
+            if task.records is None:
+                task.records = Records(directory)
+            records = task.records
+            records.write('task', {'mode': 'ai_delivery' if auto_apply else 'analysis' if analysis_mode else 'delivery', 'resuming': resuming})
+            if analysis_mode:
+                from .analysis.desktop import AnalysisRunner, AnalysisRuntime
+                if self.analysis_runtime is None:
+                    self.analysis_runtime = AnalysisRuntime()
+            if not analysis_mode or auto_apply:
+                self.delivery_stats.prepare()
             cfg = task.config
             device_cfg = cfg['device'].copy()
             if task.device is not None:
@@ -274,35 +273,63 @@ class Controller:
             task.device = (serial, adb.port)
             with self.lock:
                 self.state['device'] = f'{serial} · {adb.port}'
-            if resuming:
+            if resuming and not analysis_mode:
                 self.log('正在继续本次投递任务')
             self.log(f'手机已连接：{serial} · 端口 {adb.port}')
             use_component = device_cfg['ui_reader'] == 'component'
             self.log('控件读取方式：' + ('手机组件' if use_component else 'ADB 命令'))
             with ComponentReader(adb) if use_component else nullcontext():
-                Workflow(adb, cfg, log=self.log, progress=self.progress,
-                         checkpoint=task.checkpoint, resuming=resuming).run()
+                if analysis_mode:
+                    def notify(counts):
+                        # AnalysisRunner invokes this under the controller lock.
+                        self.state['checked'] = counts['checked']
+                        self.state['analysis_counts'] = {k: counts[k] for k in ('pass', 'skip', 'review', 'failure')}
+                    runner, extra = AnalysisRunner, {}
+                    if auto_apply:
+                        from .analysis.delivery import AiDeliveryRunner
+                        runner, extra = AiDeliveryRunner, {'progress': self.progress}
+                    runner(adb, cfg, task.checkpoint, task.analysis, self.analysis_runtime,
+                           self.stop_event, self.lock, records, notify, self.log, **extra).run()
+                else:
+                    Workflow(adb, cfg, log=lambda line: records.write('workflow', line), progress=self.progress,
+                             checkpoint=task.checkpoint, resuming=resuming).run()
+                    self.log('投递任务完成')
         except InterruptedError:
             self.log('已停止')
             result = 'stopped'
         except Exception as exc:
-            self.log('已中断：' + str(exc))
             result = 'error'
+            if records is not None:
+                try:
+                    records.write('task_error', {'type': type(exc).__name__, 'message': str(exc)})
+                except (OSError, ValueError):
+                    self.log('独立诊断记录写入失败')
+            if analysis_mode:
+                from .analysis.contracts import AnalysisError
+                message = '模型分析无法继续，请检查服务设置；详情已记录' if isinstance(exc, AnalysisError) else str(exc)
+                self.log(('AI 投递已结束：' if auto_apply else '只分析已结束：') + message)
+            else:
+                self.log('已中断：' + str(exc))
         finally:
             with self.lock:
                 self.state['running'] = False
                 self.state['stopping'] = False
                 self.state['result'] = result
-                used = self.state['done'] + task.checkpoint.unconfirmed
-                self.state['can_resume'] = result != 'complete' and used < self.state['limit']
+                used = task.analysis.get('checked', 0) if analysis_mode and not auto_apply else task.checkpoint.used
+                self.state['can_resume'] = result != 'complete' and (used < self.state['limit'] or
+                                                                 analysis_mode and bool(task.analysis.get('pending')))
 
     def _start_worker(self, task, resuming):
         previous = self.state
-        self.stop_event.clear()
+        # Never clear a cancelled token that an old network helper still holds.
+        self.stop_event = threading.Event()
         if resuming:
             self.state = dict(previous, running=True, stopping=False, result='running', can_resume=False)
         else:
-            self.state = self._new_state(task.config['run']['limit'])
+            ai = task.config['ai']['enabled']
+            auto_apply = ai and task.config['ai']['auto_apply']
+            self.state = self._new_state(task.config['analysis']['check_limit'] if ai and not auto_apply else task.config['run']['limit'])
+            self.state['mode'] = 'ai_delivery' if auto_apply else 'analysis' if ai else 'delivery'
         thread = threading.Thread(target=self._run, args=(task, resuming), daemon=True)
         try:
             thread.start()
@@ -315,7 +342,13 @@ class Controller:
 
     def start(self, cfg=None):
         cfg = read_config() if cfg is None else normalize_config(cfg)
-        Workflow.validate_config(cfg)
+        if cfg['ai']['enabled']:
+            from .analysis.desktop import validate_desktop
+            validate_desktop(cfg)
+            if cfg['ai']['auto_apply']:
+                Workflow.validate_config(cfg)
+        else:
+            Workflow.validate_config(cfg, for_delivery=True)
         with self.lock:
             if self.state['running']:
                 return False

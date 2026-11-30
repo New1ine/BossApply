@@ -1,0 +1,5 @@
+{
+  "runtime": "Ollama/v0.40.19/ollama.exe",
+  "models": "OllamaModels",
+  "host": "127.0.0.1:11434"
+}

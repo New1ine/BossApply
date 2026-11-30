@@ -526,6 +526,19 @@ class AdbClient:
             return self.ui_reader.swipe(x1, y1, x2, y2, duration)
         return self._command_swipe(x1, y1, x2, y2, duration)
 
+    def expand_job_description(self, title, body, *, timeout=10):
+        """Dispatch only a verified JD span; never approximate an inline link."""
+        self.check_stop()
+        if self.ui_reader is not None:
+            return self.ui_reader.expand_job_description(title, body, timeout=timeout)
+        from .ui_probe import ComponentReader, DETAIL_EXPANSION_VERSION, _installed_version
+        if (_installed_version(self) or 0) < DETAIL_EXPANSION_VERSION:
+            return {'ok': False, 'reason': 'component_upgrade_required'}
+        # Command dumps have finished their UiAutomation process at this point.
+        # This short-lived session is used only for a semantic expansion action.
+        with ComponentReader(self) as reader:
+            return reader.expand_job_description(title, body, timeout=timeout)
+
     @staticmethod
     def _scroll_gesture_path():
         if getattr(sys, 'frozen', False):

@@ -2,6 +2,8 @@
 
 通过 ADB 控制安卓手机上的 BOSS 直聘 App 的桌面工具。
 
+当前界面直接选择“普通海投 / AI 海投”，已移除“只分析”运行模式。普通海投不显示模型选项。AI 只筛岗位：输入仅为完整 JD 和用户岗位条件，不接收个人档案。模型可搜索选择，JD 分段、实际模型输入输出和程序评分自动记录为可读日志。详见[使用方式、评分规范与远程推理](docs/job-only-usage.md)。
+
 ## 目录结构
 
 ```text
@@ -89,7 +91,178 @@ python gui.py
 - 任务停止后，可以切换控件读取方式，再点击「继续投递」。任务从原手机和原进度继续；加载等待或无明显进展后采用的较小推进范围也会保留，继续时不会立即恢复为大步幅。
 - 任务结束后的耗时日志包含各阶段用时、分步骤控件读取用时和 ADB 操作汇总。点击、滑动和返回以实际操作及等待时间计时。写入投递统计单独计时。
 
+## 独立验证职位详情采集
+
+职位详情采集是本阶段新增的独立能力，普通「开始投递」和「继续投递」不会调用它，不改变配置、关键词和薪资筛选，也不启用 AI、评分或模型分析。先连接手机并停在 BOSS 职位列表，关闭桌面程序中正在运行的投递任务，再执行：
+
+```powershell
+python scripts/verify_job_detail.py --reader command --index 1
+# 已安装兼容手机组件时，也可以使用：
+python scripts/verify_job_detail.py --reader component --serial 手机序列号 --index 1
+# 已在手机打开职位时，滚到详情顶部再读取当前详情：
+python scripts/verify_job_detail.py --reader component --current-detail
+```
+
+`--index` 从 1 开始，只在当前屏幕完整可读的卡片中计数，不套用投递筛选条件。脚本重新核对所选卡片，打开该职位，读取职位名、公司、薪资、要求标签和 JD；需要时自动展开正文中的「查看更多」，并在已识别的正文滚动区域内小幅拖动。脚本只允许打开所选卡片、展开已核对的正文、滚动和最多一次返回，不确认沟通提示，不点击招呼、投递或发送按钮，不记录投递统计。
+
+报告默认保存到 `build/verification/<时间>-detail/`，也可用 `--output 新目录` 指定。`summary.json` 包含字段值、来源、读取状态、原因、逐屏正文与边界证据、滑动次数、手机操作记录和返回列表的独立状态；`jd.txt` 可直接查看已采集正文；`read-*.xml` 保存原始控件快照，便于核对不支持的布局。报告包含职位原文，请自行保管。
+
+正文读取状态与返回列表状态分别记录：
+
+| 正文状态 | 含义 |
+| --- | --- |
+| `complete` | 同一职位的正文起始、末尾和连续内容已确认 |
+| `missing` | 正文区域明确显示「暂无职位描述」等缺失提示 |
+| `failed` | 控件读取、连接或操作发生错误，可能保留部分正文 |
+| `unconfirmed` | 已停止、超时、布局未知、内容截断、职位身份无法确认，或滚动连续性不足；可能保留部分正文 |
+
+未在详情里读到的字段可以保留列表值，但来源标记为 `list`，字段状态为 `unconfirmed`，不会将未知当作缺失或符合。正文按相邻屏的行重叠拼接，保留原文换行、缩进和正文内的重复段落，不做全局去重；重复段落导致多种拼接位置时停止合并，原始片段仍可在报告中查看。单个长文本控件即使边界被裁剪，也会保留其可访问性文本；只有观察到其开头、末尾并确认内容连续时才确认完成。仅滑不动、控件暂时为空或出现省略号均不能证明完整。
+
+默认采集等待预算为 45 秒、最多 20 次滑动，可通过 `--timeout` 和 `--max-scrolls` 调整。读取共享剩余等待预算；接近截止时不再启动拖动。已有 ADB 动作和手机组件启动仍使用各自的有界超时，返回列表另有等待上限。按 `Ctrl+C` 请求停止，保留部分结果并停止后续手机操作；停止后不自动返回。正常结束会重新确认职位再返回列表；加 `--leave-open` 可停留详情。退出码为 0 表示正文已确认完整或明确缺失，且已确认返回（或使用了 `--leave-open`）；其他结果为 1。
+
+当前按已知正文控件 ID 或「职位描述／职位介绍」与下一节标题之间的区域识别正文，也支持真机上的「职位详情」、`tv_description` 和详情页 `rv_list` 布局。首屏必须同时核对职位名和公司。公司滚出控件树后，仅在固定标题仍一致、正文与上一已关联快照完全相同且窗口没有变化时延续关联；不会仅凭同一窗口或缺失字段将新正文归入原职位。未知布局、折叠正文和无法区分的跨屏内容都会保守报告 `unconfirmed`。关联依据为职位名、公司及本次采集 ID，不是平台职位 ID。
+
+含行内「查看更多」的正文会自动展开。**自动展开需要手机组件版本 9 或更新版本**，可通过桌面程序的「安装组件」更新；版本 8 仍可用于原有读取、滑动和投递流程。手机组件模式复用当前会话，ADB 命令模式在控件读取完成后短暂调用组件执行展开。组件在手机端重新核对职位标题和正文，优先执行正文中该链接的可访问性动作；没有链接动作时，使用 Android 返回的实际文字坐标，无法确定位置就报告不确定，不猜测坐标。链接尚不可见时先滚动再定位。组件缺失或过旧返回 `component_upgrade_required`，不支持的控件返回 `unsupported`。
+
+发出一次展开动作后会等待正文变化，核对原文前缀和职位归属，再用完整正文替换折叠片段，继续滚动确认末尾。展开失败、超时或结果无法确认时不会重复点击。`summary.json` 包含展开请求的结果及手机操作记录。`--current-detail` 也支持此流程，但首屏仍须能核对职位名和公司。
+
+2026-11-28 已在 PHK110、Android 16、BOSS `14.203_beta1` 上实测基础采集、停止事件和超时。更新到组件版本 9 后，手机组件和 ADB 命令两种模式均从列表直接打开含「查看更多」的长 JD，自动展开后经 4 次滚动采集完整的 528 字符、16 行正文，成功返回原列表，无人工预展开。原始结果保存在本地 `build/verification/`，脱敏控件结构已加入 `tests/fixtures/job_detail/` 回归用例。两种模式的实测展开方式均为可访问性链接动作；无链接动作时的文字坐标回退、其他设备和 App 版本、真实缺失正文、断连错误及真实 `Ctrl+C` 按键尚未逐一真机验证，相关失败分支由自动化测试覆盖。
+
+## 独立本地模型分析（Ollama）
+
+`bossapply/analysis/` 提供默认关闭的本地分析模块，通过 `scripts/analyze_job.py` 独立运行。它不导入手机控制模块，不调用投递流程、不修改原配置、不评分，也不下载或自动切换模型。先安装项目 Python 依赖，并自行准备已运行的 Ollama 服务和已经安装的模型。
+
+```powershell
+python -m pip install -r requirements.txt
+# 只检查连接并列出服务中的模型；不会推理或下载，关闭分析时也能检查：
+python scripts/analyze_job.py --config examples/analysis/ollama.json --check
+# 检查指定模型是否已安装（替换为上一步列出的实际名称）：
+python scripts/analyze_job.py --check --model "你的已安装模型名称"
+# 本次命令显式启用分析，不将启用状态写回文件：
+python scripts/analyze_job.py --enable --model "你的已安装模型名称" --job examples/analysis/job.json --rules examples/analysis/rules.json --output build/analysis/result.json
+# 输出固定 JSON Schema，无需 Ollama 服务：
+python scripts/analyze_job.py --schema
+```
+
+独立配置示例为 `examples/analysis/ollama.json`。`enabled` 默认 `false`，`model` 默认空，必须明确选择模型。可配置 `base_url`、连接超时 `connect_timeout`、生成请求预算 `timeout`、检查请求预算 `check_timeout`、上下文大小 `num_ctx`、输出 token 上限 `num_predict`、响应字节上限和 `think`。`think` 默认 `false`，如模型/服务不支持该参数可设为 `null` 以不发送它。命令行的 `--base-url`、`--model`、`--timeout` 可覆盖当前调用的配置。服务地址可包含部署前缀路径；不跟随 HTTP 重定向，不使用系统 HTTP 代理。
+
+当前不提供个人情况输入；旧配置的 `profile`、`use_profile` 读取时丢弃，保存时不再写入。规则采用 JSON 数组，每项包含稳定且唯一的 `id`、`category`（`hard` 硬性、`main` 主要匹配、`preference` 偏好）和 `description`。ID 允许字母、数字、下划线、点、冒号和连字符，以字母或数字开头，最长 128 字符；描述改变时由使用者维护 ID 含义。输入示例均在 `examples/analysis/` 中，使用合成岗位规则和职位。
+
+`--job` 支持三种保存格式：
+
+- 手工职位 JSON：`id` 和完整 `jd` 必填；可填写 `title`、`company`、`salary`、`requirements` 和 `read_status: "provided"`。手工输入的完整性由调用者确认。
+- 现有采集器的 `summary.json` 或单个结果 JSON：仅接受正文状态为 `complete` 的结果，沿用 `collection_id` 标识本次职位快照；不将列表来源、状态不确定的字段提升为已知信息。
+- UTF-8 `.txt` 完整 JD：由正文内容计算稳定的分析 ID。它标识这份文本，不代表平台职位 ID；手工文本的完整性同样由调用者确认。
+
+结果固定为 `schema_version`、`job_id`、`results`。每个规则恰好返回一次，结果按输入规则顺序整理，不允许增删或重复 ID。每项包含 `rule_id`、`status`、不超过 240 字符的 `reason` 和 `evidence` 数组；每条依据包含 JD 的逐字 `quote` 和 `employer_requirement`：
+
+| 字段 | 枚举值与含义 |
+| --- | --- |
+| `status` | `match` 符合、`partial` 部分符合、`mismatch` 明确不符合、`unknown` 信息不足 |
+| `employer_requirement` | `required` 雇主必须要求、`preferred` 雇主优先条件、`unspecified` 原文未明确强度 |
+
+雇主要求强度与用户规则类别分别记录。没有必要信息时应返回 `unknown`；未知可以没有依据，其他状态必须提供依据。依据只能逐字引用当前 JD，不能引用规则或职位元数据冒充 JD 原文；需要依赖元数据而缺少 JD 依据的判断保留未知。存在于原文只是结构与引用校验，不证明模型判断的语义一定正确。
+
+通过 Ollama 原生 [Chat API](https://docs.ollama.com/api/chat) 的 `format` 传入固定 [JSON Schema](https://docs.ollama.com/capabilities/structured-outputs)。系统提示固定分析职责；JD 和规则描述位于独立 user 消息的 JSON 数据内，其中的角色声明和指令不得当作系统指令。没有工具定义或执行通道，结果不包含分数或投递决策。程序额外校验结构、枚举、职位 ID、完整规则 ID 集合和原文引用；非法 JSON、缺字段、编造引用、工具调用及未正常结束的生成均拒绝，不自动修补结果或重新推理。提示隔离和结构检查不能保证任意模型都不会受到语义层面的提示注入，仍须使用实际模型另行验证。
+
+输入文件上限 1 MiB，JD 最长 80000 字符，最多 64 条规则。不会截断 JD 来适配上下文：完整消息的 UTF-8 字节数加输出预算和预留量超过 `num_ctx` 时，会在联网前报错；需自行选择支持足够上下文的模型并配置 `num_ctx`。此保守检查不是模型 tokenizer 校验，服务和模型本身的上下文限制仍须匹配。连接、检查和推理有独立请求预算，慢速响应也受读取总预算限制；系统 DNS 解析耗时取决于操作系统。
+
+成功输出严格符合 Schema 的 JSON。`--output` 只接受新文件，失败不会写入成功结果；未指定时打印到标准输出。错误以 `{"error":{"code":"...","message":"..."}}` 输出到标准错误并返回退出码 1，成功返回 0。连接检查中已连接但指定模型不在列表时也返回 1。错误代码区分 `disabled`、`invalid_input`、`connection_failed`、`timeout`、`model_unavailable`、`service_error`、`invalid_response`、`invalid_output` 和 `file_error`。
+
+**验证性质：** `tests/test_analysis.py` 使用本地模拟 HTTP 服务验证协议和异常处理。2026-11-28 后续已按用户授权在电脑上独立部署 Ollama，并对 Qwen3.5 4B、Qwen2.5 7B 运行真实模型分析、评分与异常恢复测试；配置、性能、失败样例及复现方法见[本机模型实测报告](docs/local-model-testing-2026-11-28.md)。两款默认配置都出现未知处理和引用错误，尚未验证到稳定用于自动筛选的程度。实际模型验证与模拟测试分别记录；项目 AI 仍默认关闭，应用不会自动下载模型。
+
+## 求职规则配置与离线评分（阶段一）
+
+本阶段修正规则、配置、列表筛选入口与离线评分，不接实际 AI 投递。固定工作流与有效条件如下：
+
+| 模式 | 列表筛选 | 后续流程 |
+| --- | --- | --- |
+| 普通模式 `ai.enabled=false` | 原反向排除、原正向筛选和原薪资行为 | 原自动投递及成功确认 |
+| 底层只读兼容入口 `ai.enabled=true, ai.auto_apply=false`（桌面已移除） | 只保留反向列表命中排除 | 保留供离线/开发验收；桌面读取旧配置时回到普通模式，不升级成发送 |
+| AI 自动投递 `ai.enabled=true, ai.auto_apply=true` | 只保留反向列表命中排除 | 完整 JD 采集 → 用户条件分析 → 程序放行 → 当前详情身份及控件复核 → 原招呼、成功确认及图片流程 |
+
+AI 模式完全忽略正向开关、空列表与命中情况，不作门槛、不加分。列表标签缺失且没有明确反向命中时继续进入完整 JD 采集，不凭非核心列表信息缺失增加门槛。AI 不套用旧最低/最高薪资及面议开关；薪资、工时、出差、年限等只有用户在 `ai.rules` 中明确配置才参与评估。普通模式仍保留两组正向关键词任一组命中即通过的行为、开启正向组必须非空的校验，以及原薪资边界和薪资未知跳过行为。
+
+`filters` 保存原关键词与薪资设置，`ai` 独立保存岗位预期、规则与评分策略；切换模式不覆盖任一套设置，关闭 AI 恢复旧行为。`bossapply/engine/job_filters.py` 的 `effective_filters` 与 `list_skip_reason` 明确区分有效条件；`Workflow.validate_config` 在 AI 模式不检查正向列表是否为空。
+
+**阶段四接入位置：** 控制器按三个模式分流：普通 `Workflow`、只分析 `AnalysisRunner`、AI 自动投递 `AiDeliveryRunner`。自动投递采集完整 JD 后停留在详情，程序放行后调用 `Workflow.apply_open_detail`，重新核对当前身份并读取沟通按钮，再复用原招呼确认和 `complete_delivery` 的统计、图片、返回列表流程。普通 `apply_one` 继续打开列表卡片，再调用相同的招呼逻辑。`Workflow.run` 仍拒绝 AI 配置直接绕过程序筛选。详见[阶段四说明](docs/ai-delivery.md)。
+
+`ai.enabled` 和 `ai.auto_apply` 默认均为 `false`。桌面选择 AI 海投时同时开启二者，关闭 AI 恢复原关键词和薪资行为，不再提供重复的“自动投递”开关或“只分析”模式。离线分析/评分入口保留。分析通过不计投递成功，不新增逐岗位人工确认、公司/岗位去重、公司匹配或复杂投递管理。详细判断依据保存在独立分析记录。原自动化约 7 秒一岗只是已有基线，不是 AI 推理时限。真实发送未验证。
+
+### 用户规则与配置兼容
+
+`bossapply/job_rules.py` 定义稳定规则 ID、类别、权重、核心必要信息标记和评分策略。旧配置缺少 `ai` 段时补齐关闭状态及空规则；读取不写回原文件，不把旧关键词变成规则，也不因填写规则而开启 AI。现有 GUI 保存流程保留该段，本阶段不新增规则编辑界面。Ollama 服务配置继续独立保存。
+
+示例 `examples/scoring/config.json` 中的岗位预期及出差硬条件均为虚构测试数据，不代表用户真实意向，不自动加载为默认规则。
+
+| 字段 | 默认值及约束 |
+| --- | --- |
+| `category` | 用户显式选择 `hard`、`main` 或 `preference` |
+| `weight` | `main` 默认 1，`preference` 默认 0.25；所有规则只接受 0.000001～1000000 的有限正数 |
+| `critical` | `hard`、`main` 默认 `true`，`preference` 默认 `false`；硬条件不能取消核心标记，非核心主要条件可显式设为 `false` |
+
+硬条件只参与否决和未知判定，不赚取匹配分，其存储权重不影响计算。`critical` 表示该条件未知时不得自动放行，不等同于硬条件；主要条件或偏好明确不符合时计零分。模型分别记录雇主的 `required/preferred/unspecified`，不能将优先当作必须，也不能因雇主写“必须”而新增用户硬筛。需要必须满足的限制应由用户显式配置为 `hard`。
+
+### 纯规则 100 分制
+
+AI 匹配分完全来自用户配置的主要条件与偏好。至少需要一条用户明确的主要岗位匹配条件；空规则、只有硬条件或只有偏好时拒绝生成评分。分数不是成功概率。
+
+```text
+匹配分 = 100 × Σ(权重 × 符合系数) / Σ(全部主要条件与偏好的权重)
+```
+
+`match` 系数为 1，`partial` 默认 0.5，`mismatch` 和 `unknown` 为 0；`partial_credit` 可调整为 `[0,1)`。未知及部分符合项始终保留完整权重和分母，缺少分析行直接报错，不通过删除未知项或缩小分母抬高分数。
+
+旧“95＋5”及其他合法旧分池配置仅在读取时兼容转换；`criteria_max`、`keyword_max`、`keyword_points_per_match` 已从当前配置和评分策略中移除，不再保存这些字段。迁移保留原 `pass_threshold` 数值及 `partial_credit`，不会留下只有 95 分的隐性满分。默认阈值仍为 70，但未经过实际效果校准。
+
+**评分或规则含义变化后，阈值需要重新验证，不能认为旧阈值已校准。** 每份评分记录包含 `scoring_version=2.0`、`threshold_validation_required=true` 和提示，CLI 即使写入文件也输出该提示。本阶段不提供“已校准”状态。规则含义或个人情况改变时应重新分析；仅权重或计分系数变化可离线重算，但仍需重新验证阈值。
+
+程序处理优先级：
+
+1. 用户 `hard` 规则明确 `mismatch`，或列表反向关键词明确命中：`skip`，100 分也不能抵消。
+2. 没有上述冲突，但 `hard` 为 `partial/unknown` 或 `critical=true` 的条件为 `unknown`：`review`（不自动放行）。此值仅供独立记录与后续自动化分支使用，不启动逐岗位人工确认。
+3. 其余情况按未舍入分数比较阈值，达到为 `pass`，否则为 `skip`。非核心未知计零分但不额外否决；软条件部分符合按系数得分，不被当作完全符合。
+
+反向关键词和雇主要求强度不贡献匹配分。未指定的出差、工时、年限或薪资条件不会自动进入规则，也不会凭缺失这些信息阻断评分。
+
+```powershell
+# 使用虚构职位和手工构造的结构化结果，完全离线，不调用模型或手机：
+python scripts/score_job.py --config examples/scoring/config.json --job examples/analysis/job.json --analysis examples/scoring/analysis.json --output build/scoring/result.json
+```
+
+示例得到纯规则匹配分 100，但因示例明确配置的出差硬条件冲突而输出 `skip`。`examples/scoring/analysis.json` 为合成测试样例，不是真实模型结果或人工标注。支持采集器 `summary.json` 与完整 JD `.txt`；使用真实分析时须提供当时的完整 JD 和同含义规则。
+
+评分前重新校验 Schema、完整规则 ID 集合、职位 ID 和逐字 JD 依据。新权重等程序字段不发送给模型。结果记录固定分母、已知/未知权重、逐条分值与依据、否决/未知项、评分策略、输入指纹和阈值提示；不再输出 `keyword_score` 或 `keywords` 字段。指纹仅包含本模式有效筛选条件，不因正向关键词或旧薪资设置变化而改变，但不认证旧模型结果与个人情况的语义绑定。显示保留四位小数，判定使用未舍入值。
+
+`--output` 拒绝覆盖已有文件。三种判定均属于计算成功（退出码 0），配置或分析结果无效返回 1。代码测试使用合成分析、模拟手机与本机模拟 HTTP 服务；此前的真实模型实验见[2026-11-28 历史报告](docs/local-model-testing-2026-11-28.md)，其旧分数不适用于本次 100 分制，不能视为本阶段校准。阶段一没有重新运行真实模型评估或真机验证，模型对新提示的遵循、阈值效果和后续 AI 投递链路尚未验证。
+
+## 独立岗位筛选评估（阶段二）
+
+使用 `python scripts/evaluate_jobs.py --help` 查看导入、填写意向、人工标注、调参运行、冻结与最终检验命令。个人情况、岗位预期与阈值通过独立输入接口提供，后续可接软件表单。原“95＋5”运行字段和关键词评分输出已移除，纯规则匹配分仍为 100 分。
+
+完整输入格式、统计分母、严格引用诊断、资源预算和防止最终集反复调参的流程见[独立评估说明](docs/independent-evaluation.md)。当前两份已保存真实 JD 位于 `build/evaluation-stage2/pending-real-jds/`，仅进入调参集，尚无用户真实输入或人工标签，真实质量验证未完成。七类合成样例用于代码回归，不能替代真实模型评估。本阶段不操作手机、不投递。
+
+## 桌面只分析（阶段三历史说明，现已移除该模式）
+
+以下说明保留阶段三的验收背景，当前界面与使用方式以[最新说明](docs/job-only-usage.md)为准。阶段三曾提供独立检查上限和不发送运行模式；阶段四沿用其采集、停止与缓存结构接入自动投递。目前桌面只提供普通海投和 AI 海投。
+
+模型请求在后台等待；停止后旧结果作废，旧请求尚未退出时不会叠加新请求。分析缓存按完整输入、提示/Schema、服务模型摘要/量化和参数失效；缓存命中也重新评分。正常界面保留简短状态及数量，详细记录写入配置目录的 `analysis-records/`。
+
+检查数量与结束条件、停止与恢复、缓存及验证限制见[桌面只分析说明](docs/desktop-analysis.md)。500ms 是点击停止后客户端退出模型等待的测试上限，不是推理预算；模型请求默认超时 180 秒，可在设置中调整。本阶段只有代码、模拟设备/HTTP 和桌面控件测试，未进行真实模型质量评估或真机验证。
+
+本机 Ollama 与已有模型现保存在项目的 `local-ai/`，启停使用相对路径，运行时与权重不纳入 Git。目录结构、启动方式和文件夹分发约定见[本地模型部署说明](local-ai/README.md)。
+
+## 硬件检测与首次使用引导（阶段五）
+
+在 AI 海投中点击“选择 AI 模型”，可搜索已有模型及 8 款固定版本目录；高级设置可检测硬件、连接远程服务、手动覆盖或离线试跑。检测不到的项目显示未知；远程硬件不使用本机数据代替。运行、速度、筛选质量的证据独立展示，目录选项不堆叠质量标签，目前质量推荐列表为空。
+
+目录版本的下载必须由用户确认具体名称、量化、记录大小、摘要和理由后触发；失败/取消/摘要不符不自动重试或换模型。代表性 JD 试跑仅调用分析与评分，显示实际耗时及能测到的资源数据，不连接手机或投递。模型、量化、规则等变化时提示重新验证阈值，试跑成功不等于阈值已校准。桌面开始 AI 任务前需在引导中检测并保存当前服务设置；普通模式可跳过。
+
+安装、服务位置、资源估算、手动覆盖、下载残留及排错详见[首次使用说明](docs/model-setup.md)。后台原始数据保存在 Git 忽略的 `setup-records/`。本阶段下载测试仅使用模拟服务，没有实际新增模型。
+
 ## 测试与打包
+
+2026-11-30 阶段六验收：423 项代码测试通过，Windows EXE 已重建并通过启动检查，真机完成无发送采集、展开、停止恢复与身份核验。冻结人工标注检验仅 1 个样本，AI 因引用非原文失败，筛选质量未通过；实际发送未验证。交付物、启动方式、性能口径和证据见[阶段六验收报告](docs/acceptance-stage6.md)。
 
 ```sh
 python -m unittest discover -v
@@ -107,7 +280,7 @@ python -m pip install -r requirements.txt "PyInstaller>=6.22.3,<7"
 
 生成 `build/android/BossApplyScrollGesture.jar` 和 `build/android/BossApplyUiProbe.apk`。两个脚本均支持 `-JavaPath`、`-SdkPath` 指定已有工具链；存在 `build/android-probe-toolchain/` 本地缓存时也可自动使用。Linux 源码运行或打包前，可将这两个已构建的文件复制到同样的 `build/android/` 目录。安卓构建过程、签名密钥和诊断报告保存在 `build/`，`dist/` 用于最终桌面交付物。
 
-Windows 打包前将 Android SDK Platform-Tools 放在 `platform-tools/` 或 `platform-tools/platform-tools-windows/`。从已激活的 Python 环境运行 `.\scripts\build_windows.bat --release`，生成 `dist/BossApply.exe`。完整 Release 必须同时存在上述 APK 与 JAR，程序会将它们和 ADB 一并内嵌；分发时只需提供这一个 EXE。
+Windows 打包前将 Android SDK Platform-Tools 放在 `platform-tools/` 或 `platform-tools/platform-tools-windows/`。从已激活的 Python 环境运行 `.\scripts\build_windows.bat --release`，生成 `dist/BossApply.exe`。完整 Release 必须同时存在上述 APK 与 JAR，程序会将它们和 ADB 一并内嵌。该 EXE 不含 Ollama 或模型权重。阶段五引导支持已有服务、主动下载目录模型及开始 AI 前的就绪检查；推理服务本身仍需独立安装/启动。项目便携服务将模型保存在 EXE/项目同级 `local-ai/OllamaModels`，其他本机或远程服务使用各自配置的存储目录。详见[部署说明](local-ai/README.md)。本阶段未重新打包；当前脚本不生成完整 ZIP，也未改为 PyInstaller `--onedir`，真实发送验证仍未完成。
 
 Linux 从已激活的 Python 环境运行 `bash scripts/build_linux.sh --release`，生成 `dist/BossApply/`，分发时保留整个目录。如需随包分发 ADB，将 Linux 的 Platform-Tools 放在 `platform-tools/` 或 `platform-tools/platform-tools-linux/`。也可直接使用目标系统安装的 ADB。
 

@@ -9,7 +9,18 @@ __pycache__/
 config.json
 delivery_stats.sqlite3
 delivery_stats.sqlite3-*
+analysis-records/
+setup-records/
 platform-tools/
+
+# Portable local AI: retain the layout and launchers, never vendor model weights.
+local-ai/*
+!local-ai/README.md
+!local-ai/layout.json
+!local-ai/Ollama/
+local-ai/Ollama/*
+!local-ai/Ollama/Start-Ollama.ps1
+!local-ai/Ollama/Stop-Ollama.ps1
 
 # PyInstaller outputs
 build/

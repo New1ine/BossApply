@@ -1,3 +1,4 @@
 customtkinter>=5.2,<7
 Pillow>=13.0,<14
 qrcode>=8.2,<9
+jsonschema>=4.23,<5

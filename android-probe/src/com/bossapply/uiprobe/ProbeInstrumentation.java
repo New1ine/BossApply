@@ -6,17 +6,24 @@ import android.app.Instrumentation;
 import android.app.UiAutomation;
 import android.graphics.Point;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Build;
+import android.os.Parcelable;
 import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructPollfd;
 import android.util.Xml;
+import android.text.Spanned;
+import android.text.style.ClickableSpan;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
@@ -33,6 +40,8 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -219,11 +228,24 @@ public final class ProbeInstrumentation extends Instrumentation {
             int request = input.read();
             boolean afterScroll = scrollAware && request == 'S';
             boolean gesture = gestureAware && request == 'G';
-            if (request != 'D' && !afterScroll && !gesture) {
+            boolean expand = gestureAware && request == 'E';
+            if (request != 'D' && !afterScroll && !gesture && !expand) {
                 return;
             }
             handler.postDelayed(watchdog, REQUEST_LIMIT_MS);
             try {
+                if (expand) {
+                    String title = readString(input, 4096);
+                    String body = readString(input, MAX_XML_BYTES);
+                    try {
+                        writeFrame(output, 0, expandDescription(automation, title, body));
+                    } catch (IOException | RuntimeException rejected) {
+                        String message = rejected.getMessage();
+                        writeFrame(output, 2, (message == null ? "expand_failed" : message)
+                                .getBytes(StandardCharsets.UTF_8));
+                    }
+                    continue;
+                }
                 if (gesture) {
                     int x1 = input.readInt();
                     int y1 = input.readInt();
@@ -251,6 +273,187 @@ public final class ProbeInstrumentation extends Instrumentation {
                 writeFrame(output, result.status, payload);
             } finally {
                 handler.removeCallbacks(watchdog);
+            }
+        }
+    }
+
+    private static String readString(DataInputStream input, int maximum) throws IOException {
+        int length = input.readInt();
+        if (length < 1 || length > maximum) {
+            throw new IOException("invalid_expand_request");
+        }
+        byte[] bytes = new byte[length];
+        input.readFully(bytes);
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static boolean descriptionId(String id) {
+        return id != null && (id.endsWith(":id/tv_description") || id.endsWith(":id/tv_job_detail")
+                || id.endsWith(":id/tv_job_desc") || id.endsWith(":id/tv_job_description")
+                || id.endsWith(":id/job_description") || id.endsWith(":id/tv_position_detail"));
+    }
+
+    private static String normalizedText(CharSequence text) {
+        return text == null ? "" : text.toString().replace("\r\n", "\n").replace('\r', '\n')
+                .replaceAll("^\\n+|\\n+$", "");
+    }
+
+    @SuppressWarnings("deprecation")
+    private byte[] expandDescription(UiAutomation automation, String expectedTitle, String expectedBody)
+            throws IOException {
+        if (!expectedBody.endsWith("查看更多")) {
+            throw new IOException("not_description_expansion");
+        }
+        AccessibilityNodeInfo root = automation.getRootInActiveWindow();
+        if (root == null) {
+            throw new IOException("active_window_unavailable");
+        }
+        List<AccessibilityNodeInfo> retained = new ArrayList<>();
+        retained.add(root);
+        try {
+            if (!BOSS_PACKAGE.contentEquals(root.getPackageName() == null ? "" : root.getPackageName())) {
+                throw new IOException("foreground_is_not_boss");
+            }
+            boolean titleMatches = false;
+            boolean detail = false;
+            int bodyCount = 0;
+            AccessibilityNodeInfo body = null;
+            int safeBottom = Integer.MAX_VALUE;
+            int safeTop = 0;
+            for (int i = 0; i < retained.size(); i++) {
+                if (retained.size() > 20000) {
+                    throw new IOException("hierarchy_too_large");
+                }
+                AccessibilityNodeInfo node = retained.get(i);
+                if (!node.isVisibleToUser()) {
+                    continue;
+                }
+                String id = node.getViewIdResourceName();
+                String text = normalizedText(node.getText());
+                Rect bounds = new Rect();
+                node.getBoundsInScreen(bounds);
+                if (id != null && (id.endsWith(":id/tv_job_name") || id.endsWith(":id/tv_position_name")
+                        || id.endsWith(":id/tv_title") || id.endsWith(":id/tv_job_title")
+                        || id.endsWith(":id/job_name"))) {
+                    if (!text.isEmpty() && !expectedTitle.equals(text)) {
+                        throw new IOException("job_title_changed");
+                    }
+                    titleMatches |= expectedTitle.equals(text);
+                    if (id.endsWith(":id/tv_title")) {
+                        safeTop = Math.max(safeTop, bounds.bottom);
+                    }
+                }
+                if (id != null && (id.endsWith(":id/btn_chat") || id.endsWith(":id/btn_youxuan"))) {
+                    detail = true;
+                    safeBottom = Math.min(safeBottom, bounds.top);
+                }
+                if (id != null && id.endsWith(":id/editText_with_scrollbar")) {
+                    throw new IOException("chat_page");
+                }
+                if (descriptionId(id) && expectedBody.equals(text)) {
+                    body = node;
+                    bodyCount++;
+                }
+                for (int childIndex = 0; childIndex < node.getChildCount(); childIndex++) {
+                    AccessibilityNodeInfo child = node.getChild(childIndex);
+                    if (child != null) {
+                        retained.add(child);
+                    }
+                }
+            }
+            if (!titleMatches || !detail || bodyCount != 1 || body == null) {
+                throw new IOException("description_identity_unconfirmed");
+            }
+            CharSequence text = body.getText();
+            if (text instanceof Spanned) {
+                Spanned spanned = (Spanned) text;
+                ClickableSpan chosen = null;
+                for (ClickableSpan span : spanned.getSpans(0, text.length(), ClickableSpan.class)) {
+                    int start = spanned.getSpanStart(span), end = spanned.getSpanEnd(span);
+                    if (start >= 0 && end > start && "查看更多".equals(text.subSequence(start, end).toString().trim())) {
+                        if (chosen != null) {
+                            throw new IOException("ambiguous_expand_span");
+                        }
+                        chosen = span;
+                    }
+                }
+                if (chosen != null) {
+                    // AccessibilityClickableSpan carries its node's connection;
+                    // Android dispatches only this exact span's action remotely.
+                    chosen.onClick(null);
+                    return "{\"ok\":true,\"method\":\"clickable_span\"}".getBytes(StandardCharsets.UTF_8);
+                }
+            }
+            // Some apps expose styled text without a clickable span. Ask Android
+            // for the actual rendered character rectangles, never estimate them.
+            if (Build.VERSION.SDK_INT < 26) {
+                return "{\"ok\":false,\"reason\":\"unsupported\"}".getBytes(StandardCharsets.UTF_8);
+            }
+            Bundle args = new Bundle();
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, text.length() - 4);
+            args.putInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, 4);
+            if (!body.refreshWithExtraData(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, args)
+                    || !expectedBody.equals(normalizedText(body.getText()))) {
+                throw new IOException("description_changed");
+            }
+            Parcelable[] characters = body.getExtras().getParcelableArray(
+                    AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY);
+            if (characters == null || characters.length != 4) {
+                return "{\"ok\":false,\"reason\":\"unsupported\"}".getBytes(StandardCharsets.UTF_8);
+            }
+            Rect bounds = new Rect();
+            body.getBoundsInScreen(bounds);
+            RectF target = new RectF();
+            for (Parcelable character : characters) {
+                if (!(character instanceof RectF) || ((RectF) character).isEmpty()) {
+                    return "{\"ok\":false,\"reason\":\"not_visible\"}".getBytes(StandardCharsets.UTF_8);
+                }
+                RectF box = (RectF) character;
+                if (box.left < bounds.left || box.right > bounds.right || box.top <= safeTop
+                        || box.top < bounds.top || box.bottom > bounds.bottom || box.bottom >= safeBottom) {
+                    return "{\"ok\":false,\"reason\":\"not_visible\"}".getBytes(StandardCharsets.UTF_8);
+                }
+                // The last glyph is inside the link even if it wraps a line.
+                target.set(box);
+            }
+            AccessibilityNodeInfo current = automation.getRootInActiveWindow();
+            try {
+                if (current == null || current.getWindowId() != root.getWindowId()
+                        || !BOSS_PACKAGE.contentEquals(current.getPackageName() == null ? "" : current.getPackageName())) {
+                    throw new IOException("window_changed_before_expand");
+                }
+            } finally {
+                if (current != null) current.recycle();
+            }
+            long downTime = SystemClock.uptimeMillis();
+            MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN,
+                    target.centerX(), target.centerY(), 0);
+            MotionEvent up = MotionEvent.obtain(downTime, downTime + 60, MotionEvent.ACTION_UP,
+                    target.centerX(), target.centerY(), 0);
+            down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            boolean released = false;
+            try {
+                if (!automation.injectInputEvent(down, true)) {
+                    throw new IOException("expand_tap_unconfirmed");
+                }
+                SystemClock.sleep(60);
+                released = automation.injectInputEvent(up, true);
+                if (!released) throw new IOException("expand_tap_unconfirmed");
+            } finally {
+                if (!released) {
+                    MotionEvent cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(),
+                            MotionEvent.ACTION_CANCEL, target.centerX(), target.centerY(), 0);
+                    cancel.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                    try { automation.injectInputEvent(cancel, true); } finally { cancel.recycle(); }
+                }
+                down.recycle();
+                up.recycle();
+            }
+            return "{\"ok\":true,\"method\":\"character_bounds\"}".getBytes(StandardCharsets.UTF_8);
+        } finally {
+            for (AccessibilityNodeInfo node : retained) {
+                node.recycle();
             }
         }
     }

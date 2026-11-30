@@ -2,14 +2,14 @@
 import re
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from decimal import Decimal
 
 from .adb_client import AdbTimeoutError, ComponentUiTransition, TransientUiDumpError, UiDumpError
 from .uixml import query, queries, rect, middle, list_cards
 from .scrolling import find_anchor, observed_list_motion, plan_job_swipe
 from .list_state import job_list_state
+from .job_filters import KEYWORD_SCOPES, matching_keyword, keyword_skip_reason, salary_result, effective_filters, list_skip_reason
 
 
 BOSS_PACKAGE = "com.hpbr.bosszhipin"
@@ -60,13 +60,6 @@ PREVIEW_CONFIRM_LABEL = re.compile(
 CONTACT_QUOTA_REMINDER = re.compile(
     r"您今天已与[0-9]{1,3}位BOSS沟通[，,]还剩(?P<remaining>[0-9]{1,3})次沟通机会哦"
 )
-KEYWORD_SCOPES = (("", "岗位名称"), ("require_", "岗位要求"))
-NEGOTIABLE_SALARY = re.compile(r"(?:(?:薪资|薪酬|工资|待遇)\s*:?\s*)?面议")
-SALARY_FORMAT = re.compile(
-    r"(?P<low>[0-9]+(?:\.[0-9]+)?)(?:\s*[-~−–—至]\s*(?P<high>[0-9]+(?:\.[0-9]+)?))?"
-    r"\s*(?:(?P<daily>元\s*/\s*天)|K(?:\s*·\s*[0-9]+\s*薪)?)",
-    re.IGNORECASE,
-)
 ADB_TIMING_LABELS = {
     "dump_ui": "读取控件 XML",
     "tap": "点击（含操作停顿）",
@@ -109,16 +102,6 @@ class DeliveryCheckpoint:
     @property
     def used(self):
         return self.success + self.unconfirmed
-
-
-def matching_keyword(keywords, texts):
-    texts = tuple(text.casefold() for text in texts)
-    for keyword in keywords:
-        keyword = keyword.strip()
-        folded = keyword.casefold()
-        if folded and any(folded in text for text in texts):
-            return keyword
-    return None
 
 
 def _image_indices(config):
@@ -235,17 +218,20 @@ class Workflow:
                 self.log(f"  {COMPONENT_TRANSITION_LABELS.get(reason, '界面过渡')}　{count} 次")
 
     @staticmethod
-    def validate_config(config):
+    def validate_config(config, *, for_delivery=False):
         if config["actions"].get("quick_phrase"):
             raise ValueError("常用语功能暂未完成实机验证，请先关闭该选项")
         if config["actions"].get("image"):
             _image_indices(config)
-        filters = config.get("filters", {})
+        ai_enabled = config.get('ai', {}).get('enabled', False)
+        filters = effective_filters(config.get("filters", {}), ai_enabled=ai_enabled)
         for prefix, label in KEYWORD_SCOPES:
             if filters.get(f"{prefix}include_enabled") and not any(
                 keyword.strip() for keyword in filters.get(f"{prefix}include_keywords", [])
             ):
                 raise ValueError(f"开启{label}正向筛选后，请至少添加一个关键词")
+        if ai_enabled and for_delivery:
+            raise ValueError('AI 必须经过桌面分析及程序放行入口，不能直接运行普通投递')
 
     def _dismiss_contact_quota_reminder(self, root):
         title = query(root, id="tv_title", text="温馨提示")
@@ -284,7 +270,7 @@ class Workflow:
         self.log(f"已确认 BOSS 直聘沟通提示：{message}")
         return True
 
-    def ui_samples(self, deadline, interval=None, *, image_wait=None, step=None):
+    def ui_samples(self, deadline, interval=None, *, image_wait=None, step=None, dismiss_reminders=True):
         if interval is None:
             interval = COMPONENT_POLL_INTERVAL if self._component_mode else self.timing["poll_interval"]
         elif self._component_mode:
@@ -292,12 +278,13 @@ class Workflow:
         retries = 0
         reported_retry = False
         read_budget = COMPONENT_POLL_INTERVAL if self._component_mode else 0
-        read_options = {'wait_for_scroll': True} if self._component_mode and step in ('job_scroll', 'album_list') else {}
+        read_options = {'wait_for_scroll': True} if self._component_mode and step in ('job_scroll', 'album_list', 'detail_scroll') else {}
         started = time.monotonic()
         next_report = started + IMAGE_WAIT_LOG_INTERVAL
         if image_wait is not None:
             self.log(f"图片发送：等待{image_wait}…")
         while (now := time.monotonic()) < deadline:
+            self.adb.check_stop()
             if image_wait is not None and now >= next_report:
                 self.log(f"图片发送：仍在等待{image_wait}，已用时 {now - started:.1f} 秒")
                 next_report = now + IMAGE_WAIT_LOG_INTERVAL
@@ -350,7 +337,7 @@ class Workflow:
                         for attr in ("window-id", "scroll-sequence", "touch-slop"):
                             if (value := root.get(attr)) is not None:
                                 windows[0].set(attr, value)
-                    if not self._dismiss_contact_quota_reminder(windows[0]):
+                    if not dismiss_reminders or not self._dismiss_contact_quota_reminder(windows[0]):
                         yield windows[0]
 
             remaining = deadline - time.monotonic()
@@ -509,10 +496,11 @@ class Workflow:
             cards = None
         raise UiTimeoutError("待检查职位尚未进入完整可读区域，已暂停继续滑动，请检查手机列表后继续")
 
-    def open_job(self, card):
+    def open_job(self, card, *, deadline=None, dismiss_reminders=True):
         if self._component_mode:
             previous = None
-            for root in self.ui_samples(time.monotonic() + self.timeout, step="job_detail"):
+            for root in self.ui_samples(deadline if deadline is not None else time.monotonic() + self.timeout,
+                                        step="job_detail", dismiss_reminders=dismiss_reminders):
                 cards = self.job_list_cards(root) or ()
                 current = next((item for item in cards if item["key"] == card["key"] and item["complete"]), None)
                 signature = (root.get("window-id"), current["bounds"]) if current is not None else None
@@ -526,11 +514,14 @@ class Workflow:
         self.log("进入职位：" + card["title"] + " | " + card["company"])
         self._adb_call("tap", (x1 + x2) // 2, (y1 + y2) // 2, transition=True)
 
-    def greeting_button(self):
+    def greeting_button(self, *, verify=None):
         """仅识别职位详情页中可用的沟通按钮。"""
         self._verified_detail_skip = False
         stable = _StableTarget() if self._component_mode else None
-        for root in self.ui_samples(time.monotonic() + self.timeout, step="job_detail"):
+        for root in self.ui_samples(time.monotonic() + self.timeout, step="job_detail",
+                                    dismiss_reminders=verify is None):
+            if verify is not None:
+                verify(root)
             labels = []
             buttons = self.detail_buttons(root)
             candidate = None
@@ -895,53 +886,18 @@ class Workflow:
         raise UiTimeoutError("限时返回后仍未确认职位列表，已停止投递")
 
     def keyword_skip_reason(self, card):
-        filters = self.cfg.get("filters", {})
-        values = ((card["title"],), card.get("requirements", ()))
-        include_labels = []
-        include_matched = False
-        for (prefix, label), texts in zip(KEYWORD_SCOPES, values):
-            if filters.get(f"{prefix}exclude_enabled"):
-                matched = matching_keyword(filters.get(f"{prefix}exclude_keywords", []), texts)
-                if matched is not None:
-                    return f"{label}命中反向关键词「{matched}」"
-            if filters.get(f"{prefix}include_enabled"):
-                include_labels.append(label)
-                include_matched = include_matched or matching_keyword(
-                    filters.get(f"{prefix}include_keywords", []), texts
-                ) is not None
-        if include_labels and not include_matched:
-            return f"{'和'.join(include_labels)}未命中正向关键词"
-        return None
+        return keyword_skip_reason(self._effective_filters(), card)
+
+    def _effective_filters(self):
+        return effective_filters(self.cfg.get('filters', {}), ai_enabled=self.cfg.get('ai', {}).get('enabled', False))
 
     def salary_skip_reason(self, card):
-        filters = self.cfg.get("filters", {})
-        salary = unicodedata.normalize("NFKC", card.get("salary") or "").strip()
-        if NEGOTIABLE_SALARY.fullmatch(salary):
-            return None if filters.get("allow_negotiable_salary", True) else "薪资面议，未勾选允许面议"
-
-        daily = (filters.get("min_daily_salary"), filters.get("max_daily_salary"))
-        monthly = (filters.get("min_monthly_salary_k"), filters.get("max_monthly_salary_k"))
-        if all(bound is None for bound in (*daily, *monthly)):
-            return None
-
-        match = SALARY_FORMAT.fullmatch(salary)
-        if match is None:
-            return "薪资未知，无法判断是否符合薪资限制"
-        low = Decimal(match["low"])
-        high = Decimal(match["high"]) if match["high"] is not None else low
-        if low <= 0 or high < low:
-            return "薪资未知，无法判断是否符合薪资限制"
-
-        bounds, unit = (daily, "元/天") if match["daily"] else (monthly, "K")
-        minimum, maximum = bounds
-        if minimum is not None and low < Decimal(str(minimum)):
-            return f"薪资下限 {low:g}{unit} 低于设定的 {minimum:g}{unit}"
-        if maximum is not None and high > Decimal(str(maximum)):
-            return f"薪资上限 {high:g}{unit} 高于设定的 {maximum:g}{unit}"
-        return None
+        result = salary_result(self._effective_filters(), card)
+        return result.reason if result.status != 'match' else None
 
     def filter_skip_reason(self, card):
-        return self.keyword_skip_reason(card) or self.salary_skip_reason(card)
+        return list_skip_reason(self.cfg.get('filters', {}), card,
+                                ai_enabled=self.cfg.get('ai', {}).get('enabled', False))
 
     def apply_one(self, card):
         self._attachment_point = None
@@ -949,6 +905,16 @@ class Workflow:
         with self._measure(self._phase_times, "打开职位详情并识别沟通按钮"):
             self.open_job(card)
             button = self.greeting_button()
+        return self._greet(card, button)
+
+    def apply_open_detail(self, card, *, verify, guard):
+        """AI handoff: read current controls and identity without reopening the card."""
+        self._attachment_point = None
+        self._verified_detail_skip = False
+        button = self.greeting_button(verify=verify)
+        return self._greet(card, button, guard=guard)
+
+    def _greet(self, card, button, *, guard=nullcontext):
         if button is None:
             self.log("已跳过：" + card["title"])
             return False
@@ -957,9 +923,12 @@ class Workflow:
         self.log("正在点击立即沟通：" + card["title"])
         point = middle(button)
         self.adb.check_stop()
+        attempted = False
         try:
             with self._measure(self._phase_times, "点击沟通并确认聊天页"):
-                self._adb_call("tap", *point, transition=True)
+                with guard():
+                    attempted = True
+                    self._adb_call("tap", *point, transition=True)
                 _, chat = self.wait_node("聊天输入框", id=CHAT_INPUT, with_root=True,
                                          require_enabled=self._component_mode, step="chat")
                 attachment = query(chat, id="mMoreIcon")
@@ -969,8 +938,9 @@ class Workflow:
             self.log(f"确认招呼时超时：{exc}，当前职位的招呼结果待确认")
             return None
         except (RuntimeError, InterruptedError):
-            self.record_card(card, None)
-            self.log("当前职位的招呼结果待确认，请在手机上核对")
+            if attempted:
+                self.record_card(card, None)
+                self.log("当前职位的招呼结果待确认，请在手机上核对")
             raise
 
         return True
@@ -988,8 +958,36 @@ class Workflow:
             checkpoint.unconfirmed += 1
             self.log(f"招呼结果待确认 {checkpoint.unconfirmed} 个，已计入投递上限")
 
+    def complete_delivery(self, card, result):
+        """Shared confirmation accounting, image flow and list recovery."""
+        checkpoint = self.checkpoint
+        limit = int(self.cfg["run"].get("limit", 2))
+        self.record_card(card, result)
+        from_chat = False
+        if result is True:
+            with self._measure(self._phase_times, "写入投递统计"):
+                self.progress(checkpoint.success, card["title"])
+            self.log(f"招呼已确认，成功投递：{checkpoint.success}/{limit}")
+            from_chat = True
+            if self.cfg["actions"].get("image", False):
+                try:
+                    confirmed = self.send_image()
+                except (RuntimeError, ValueError) as exc:
+                    from_chat = False
+                    self.log(f"图片未确认：{exc}（招呼已计入成功）")
+                else:
+                    if confirmed:
+                        self.log("图片发送流程完成，已回到聊天页")
+                    else:
+                        self.log("顶部确认后已回到聊天页，图片送达待核对")
+        with self._measure(self._phase_times, "返回并核对职位列表"):
+            visible_cards = self.recover_to_list(
+                card, from_chat=from_chat, from_details=self._verified_detail_skip
+            )
+        return visible_cards
+
     def run(self):
-        self.validate_config(self.cfg)
+        self.validate_config(self.cfg, for_delivery=True)
         self._phase_times.clear()
         self._adb_times.clear()
         self._ui_times.clear()
@@ -1029,28 +1027,7 @@ class Workflow:
                 continue
 
             result = self.apply_one(card)
-            self.record_card(card, result)
-            from_chat = False
-            if result is True:
-                with self._measure(self._phase_times, "写入投递统计"):
-                    self.progress(checkpoint.success, card["title"])
-                self.log(f"招呼已确认，成功投递：{checkpoint.success}/{limit}")
-                from_chat = True
-                if self.cfg["actions"].get("image", False):
-                    try:
-                        confirmed = self.send_image()
-                    except (RuntimeError, ValueError) as exc:
-                        from_chat = False
-                        self.log(f"图片未确认：{exc}（招呼已计入成功）")
-                    else:
-                        if confirmed:
-                            self.log("图片发送流程完成，已回到聊天页")
-                        else:
-                            self.log("顶部确认后已回到聊天页，图片送达待核对")
-            with self._measure(self._phase_times, "返回并核对职位列表"):
-                visible_cards = self.recover_to_list(
-                    card, from_chat=from_chat, from_details=self._verified_detail_skip
-                )
+            visible_cards = self.complete_delivery(card, result)
 
         self.log(
             f"本轮完成：成功投递 {checkpoint.success} 个，"
