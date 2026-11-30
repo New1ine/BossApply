@@ -30,6 +30,39 @@ class AiDeliveryRunner(AnalysisRunner):
     def _read_usable(self, read):
         return read.status == 'complete' and read.return_status == 'not_requested'
 
+    def _can_direct_apply(self):
+        return True
+
+    def _direct_apply(self, card, screen_result):
+        pending = self.state['pending']
+        with self.gate:
+            check_stop(self.stopped)
+            previous = pending.get('analysis_outcome')
+            if previous != 'pass':
+                if previous is not None:
+                    self.state[previous] -= 1
+                self.state['pass'] += 1
+                pending['analysis_outcome'] = 'pass'
+            self.notify(self.state)
+        record = {'card': card['key'], 'list_screen': screen_result, 'direct_apply': True}
+        self.records.write('direct_apply_before_delivery', record)
+        check_stop(self.stopped)
+        if self._has_budget():
+            with self._dispatch_guard():
+                pass
+            result = self.workflow.apply_one(card)
+            pending['delivery_finished'] = True
+            self.workflow.complete_delivery(card, result)
+            self.records.write('delivery_confirmation', {'card': card['key'], 'confirmed': result,
+                                                         'direct_apply': True})
+        else:
+            self.workflow.record_card(card, False)
+            pending['delivery_finished'] = True
+        with self.gate:
+            check_stop(self.stopped)
+            self.state.pop('pending', None)
+        self.records.write('result', record)
+
     def _verify(self, root, pending):
         check_stop(self.stopped)
         read = pending.get('read')

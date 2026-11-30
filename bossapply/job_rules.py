@@ -122,6 +122,8 @@ class JobRuleSettings:
     schema_version: int = 1
     auto_apply: bool = False
     expectations: str = ''
+    list_screening: bool = False
+    fast_apply_on_clear_match: bool = False
 
     @classmethod
     def from_dict(cls, value):
@@ -138,11 +140,15 @@ class JobRuleSettings:
         return cls(enabled=_bool(value.get('enabled', False), 'AI 开关'), rules=rules,
                    scoring=ScoringPolicy.from_dict(value.get('scoring', {})),
                    auto_apply=_bool(value.get('auto_apply', False), 'AI 自动投递开关'),
-                   expectations=_text(value.get('expectations', ''), '岗位预期', 1000))
+                   expectations=_text(value.get('expectations', ''), '岗位预期', 1000),
+                   list_screening=_bool(value.get('list_screening', False), '列表粗筛开关'),
+                   fast_apply_on_clear_match=_bool(value.get('fast_apply_on_clear_match', False), '明显对口直接投递开关'))
 
     def to_dict(self):
         return {'schema_version': self.schema_version, 'enabled': self.enabled, 'auto_apply': self.auto_apply,
                 'expectations': self.expectations,
+                'list_screening': self.list_screening,
+                'fast_apply_on_clear_match': self.fast_apply_on_clear_match,
                 'rules': [asdict(rule) for rule in self.rules],
                 'scoring': asdict(self.scoring)}
 

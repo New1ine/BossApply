@@ -14,7 +14,8 @@ import uuid
 from xml.etree import ElementTree
 
 from . import ollama
-from .contracts import ANALYSIS_SCHEMA, AnalysisError, AnalysisRequest, InputError, saved_job, validate_analysis
+from .contracts import (ANALYSIS_SCHEMA, LIST_SCREEN_SCHEMA, AnalysisError, AnalysisRequest, InputError,
+                        saved_job, validate_analysis, validate_list_screen)
 from .evaluation import model_metadata
 from .ollama import (OllamaAnalyzer, OllamaConfig, ConnectionError, RequestTimeout, ServiceError,
                      ResponseError, ModelUnavailable)
@@ -137,6 +138,42 @@ class AnalysisRuntime:
                 self.cache.popitem(last=False)
         return result, False
 
+    @staticmethod
+    def list_screen_key(rules, card, config, metadata):
+        summary = {
+            'title': str(card.get('title') or ''),
+            'company': str(card.get('company') or ''),
+            'salary': str(card.get('salary') or ''),
+            'requirements': [str(item) for item in (card.get('requirements') or [])][:20],
+        }
+        return digest({'kind': 'list_screen', 'card': summary, 'rules': rules,
+                       'prompt': ollama.LIST_SCREEN_PROMPT,
+                       'prompt_version': ollama.LIST_SCREEN_PROMPT_VERSION,
+                       'schema': LIST_SCREEN_SCHEMA, 'service': config.base_url,
+                       'model': metadata['selected'], 'details': metadata['details'],
+                       'service_version': metadata['check']['version'], 'parameters': asdict(config)})
+
+    def screen_list_card(self, analyzer, rules, card, metadata, stopped, gate):
+        key = self.list_screen_key(rules, card, analyzer.config, metadata)
+        with gate:
+            check_stop(stopped)
+            cached = copy.deepcopy(self.cache.get(key))
+            if cached is not None:
+                self.cache.move_to_end(key)
+        if cached is not None:
+            result = validate_list_screen(cached)
+            check_stop(stopped)
+            return result, True
+        result = self.call(lambda: analyzer.screen_list_card(rules, card), stopped)
+        result = validate_list_screen(result)
+        with gate:
+            check_stop(stopped)
+            self.cache[key] = copy.deepcopy(result)
+            self.cache.move_to_end(key)
+            while len(self.cache) > self.capacity:
+                self.cache.popitem(last=False)
+        return result, False
+
 
 class RecordedWorkflow(Workflow):
     def __init__(self, *args, record=lambda kind, value: None, **kwargs):
@@ -192,6 +229,12 @@ class AnalysisRunner:
 
     def _read_usable(self, read):
         return read.status == 'complete' and read.return_status == 'complete'
+
+    def _can_direct_apply(self):
+        return False
+
+    def _direct_apply(self, card, screen_result):
+        raise RuntimeError('当前模式不允许列表直接投递')
 
     def _finish(self, card, outcome, record):
         with self.gate:
@@ -276,6 +319,32 @@ class AnalysisRunner:
                 if reason:
                     self._finish(card, 'skip', {'card': card['key'], 'reverse_excluded': reason})
                     continue
+                if (self.config['ai'].get('list_screening') and 'job' not in pending
+                        and 'list_screen' not in pending):
+                    try:
+                        screen_result, screen_hit = self.runtime.screen_list_card(
+                            analyzer, settings.analysis_rules(), card, metadata, self.stopped, self.gate)
+                        check_stop(self.stopped)
+                        pending['list_screen'] = screen_result
+                        self.records.write('list_screen', {'card': card['key'], 'result': screen_result,
+                                                           'cache_hit': screen_hit})
+                        if screen_result['decision'] == 'skip':
+                            self._finish(card, 'skip', {'card': card['key'], 'list_screen': screen_result})
+                            failures = 0
+                            continue
+                        if (screen_result['decision'] == 'direct_apply'
+                                and self.config['ai'].get('fast_apply_on_clear_match')
+                                and self._can_direct_apply()):
+                            self._direct_apply(card, screen_result)
+                            cards = None
+                            failures = 0
+                            continue
+                    except AnalysisError as exc:
+                        self.records.write('list_screen_error', {'card': card['key'], 'code': exc.code,
+                                                                 'message': str(exc)})
+                        if isinstance(exc, ModelUnavailable):
+                            raise RuntimeError(f'所选模型不可用，已结束{self.task_label}任务') from exc
+                        # On transient/parse error in coarse screen, fall back to full JD inspection.
                 if 'job' not in pending:
                     read = self._collect(card, resumed)
                     self.records.write('collection', read.to_dict())

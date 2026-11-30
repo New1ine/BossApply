@@ -612,11 +612,20 @@ class Desktop(ctk.CTk):
 
         ai_bottom = ctk.CTkFrame(self.ai_fields, fg_color='transparent')
         ai_bottom.pack(fill='x', padx=18, pady=(0, 12))
-        self.ai_threshold = self._inline_entry(ai_bottom, '通过分数', width=82, autosave=True)
-        self.ai_notice = ctk.CTkLabel(
-            ai_bottom, text='服务地址、上下文与试跑统一在“AI 服务与模型”页配置。',
-            text_color=MUTED, font=ctk.CTkFont(size=12), anchor='w')
-        self.ai_notice.pack(side='left', fill='x', expand=True)
+        self.ai_threshold = self._inline_entry(ai_bottom, '通过分数', width=76, autosave=True)
+        self.ai_list_screening = tk.BooleanVar(master=self, value=False)
+        self.ai_fast_apply = tk.BooleanVar(master=self, value=False)
+        self.list_screen_cb = ctk.CTkCheckBox(
+            ai_bottom, text='列表粗筛（不符直接跳过）', variable=self.ai_list_screening,
+            text_color=TEXT, checkbox_width=19, checkbox_height=19, fg_color=ACCENT,
+            command=self._on_list_screen_toggle)
+        self.list_screen_cb.pack(side='left', padx=(6, 12))
+        self.fast_apply_cb = ctk.CTkCheckBox(
+            ai_bottom, text='明显对口直接投递', variable=self.ai_fast_apply,
+            text_color=TEXT, checkbox_width=19, checkbox_height=19, fg_color=ACCENT,
+            command=self._schedule_autosave)
+        self.fast_apply_cb.pack(side='left')
+        self.ai_notice = ctk.CTkLabel(ai_bottom, text='', text_color=MUTED, font=ctk.CTkFont(size=12))
 
         # --- Card 3: 发送方式（单行紧凑排版，去掉空白大框） ---
         send = self._card(content)
@@ -927,6 +936,9 @@ class Desktop(ctk.CTk):
             for key, variable in self.analysis_fields.items():
                 variable.set(str(c['analysis'][key]))
             self.ai_threshold.set(str(c['ai']['scoring']['pass_threshold']))
+            self.ai_list_screening.set(bool(c['ai'].get('list_screening', False)))
+            self.ai_fast_apply.set(bool(c['ai'].get('fast_apply_on_clear_match', False)))
+            self._sync_fast_apply_state()
             self.ai_think.set({False: '关闭', True: '开启', None: '模型默认'}[c['analysis']['think']])
             self.expectations_box.delete('1.0', 'end')
             self.expectations_box.insert('1.0', c['ai']['expectations'])
@@ -955,6 +967,16 @@ class Desktop(ctk.CTk):
             self.ordinary_panel.pack(fill='x')
         self.start_btn.configure(text='开始投递')
         self._model_label()
+
+    def _on_list_screen_toggle(self):
+        self._sync_fast_apply_state()
+        self._schedule_autosave()
+
+    def _sync_fast_apply_state(self):
+        enabled = self.ai_list_screening.get()
+        if not enabled:
+            self.ai_fast_apply.set(False)
+        self.fast_apply_cb.configure(state='normal' if enabled else 'disabled')
 
     def _mode_changed(self, value):
         self.ai_enabled.set(value == 'AI 投递')
@@ -1261,6 +1283,8 @@ class Desktop(ctk.CTk):
         cfg['ai']['enabled'] = bool(self.ai_enabled.get())
         cfg['ai']['auto_apply'] = bool(self.ai_auto_apply.get())
         cfg['ai']['expectations'] = self.expectations_box.get('1.0', 'end-1c').strip()
+        cfg['ai']['list_screening'] = bool(self.ai_list_screening.get())
+        cfg['ai']['fast_apply_on_clear_match'] = bool(self.ai_list_screening.get() and self.ai_fast_apply.get())
         cfg['ai']['scoring']['pass_threshold'] = float(self.ai_threshold.get())
         if self.setup_panel is not None:
             self.setup_panel.export_settings(cfg)

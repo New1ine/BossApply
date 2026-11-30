@@ -20,7 +20,31 @@ def _display(value):
         return float(value.quantize(Decimal('.0001'), rounding=ROUND_HALF_UP))
 
 
-def score_project_config(config, job, analysis):
+def analysis_binding(settings, job, *, prompt_version=None, model=None):
+    """Bind an analysis result to JD text, rule semantics, prompt version, and model.
+
+    Excludes rule weights, critical flags, partial_credit, and pass_threshold so
+    changing scoring policy alone still permits deterministic offline rescoring.
+    """
+    try:
+        resolved = resolved_rules(settings)
+        request = AnalysisRequest.from_data(resolved.analysis_rules(), job)
+    except (RuleConfigError, ValueError) as exc:
+        raise InputError(str(exc)) from exc
+    payload = {
+        'jd': request.job['jd'],
+        'rules': [{'id': rule.id, 'category': rule.category, 'description': rule.description}
+                  for rule in resolved.rules],
+    }
+    if prompt_version is not None:
+        payload['prompt_version'] = prompt_version
+    if model is not None:
+        payload['model'] = model
+    digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False).encode('utf-8')).hexdigest()
+    return {'semantic_digest': digest, 'prompt_version': prompt_version, 'model': model}
+
+
+def score_project_config(config, job, analysis, *, binding=None):
     """Offline scoring with desktop-effective rules, even when AI is off."""
     if not isinstance(config, dict) or not isinstance(config.get('filters', {}), dict):
         raise InputError('项目配置和筛选设置必须为对象')
@@ -29,10 +53,10 @@ def score_project_config(config, job, analysis):
     except RuleConfigError as exc:
         raise InputError(str(exc)) from exc
     return score_job(settings, job, analysis,
-                     filters=config.get('filters', {}))
+                     filters=config.get('filters', {}), binding=binding)
 
 
-def score_job(settings, job, analysis, *, filters=None):
+def score_job(settings, job, analysis, *, filters=None, binding=None):
     """Return pass/skip/review, never a delivery command or probability.
 
     Unknowns score zero and retain their full denominator weight. All configured
@@ -41,9 +65,7 @@ def score_job(settings, job, analysis, *, filters=None):
     preference to a hard rule. Configure a must-pass condition as category=hard.
     """
     try:
-        if isinstance(settings, JobRuleSettings):
-            settings = settings.to_dict()
-        settings = JobRuleSettings.from_dict(settings)
+        settings = resolved_rules(settings)
         if not any(rule.category == 'main' for rule in settings.rules):
             raise InputError('评分至少需要一条主要匹配条件；不会仅凭偏好生成通过结果')
         request = AnalysisRequest.from_data(settings.analysis_rules(), job)
@@ -52,6 +74,18 @@ def score_job(settings, job, analysis, *, filters=None):
             {} if filters is None else filters, ai_enabled=True)), ai_enabled=True)
     except (RuleConfigError, ValueError) as exc:
         raise InputError(str(exc)) from exc
+    if binding is not None:
+        if not isinstance(binding, dict) or not isinstance(binding.get('semantic_digest'), str):
+            raise InputError('结果版本绑定格式无效')
+        expected_binding = analysis_binding(
+            settings, request.job,
+            prompt_version=binding.get('prompt_version'),
+            model=binding.get('model'),
+        )
+        if binding['semantic_digest'] != expected_binding['semantic_digest']:
+            raise InputError('旧分析结果与当前 JD、规则含义、提示或模型版本不匹配，不能直接重算；仅权重或阈值变化允许直接重算')
+    else:
+        expected_binding = analysis_binding(settings, request.job)
     rows = {row['rule_id']: row for row in analysis['results']}
     policy = settings.scoring
     with localcontext() as context:
@@ -126,5 +160,6 @@ def score_job(settings, job, analysis, *, filters=None):
             'unknown_rule_ids': [row['rule_id'] for row in analysis['results'] if row['status'] == 'unknown'],
             'vetoes': vetoes, 'pending_rules': pending, 'hard_filters': hard_filters,
             'rules': details,
+            'semantic_binding': expected_binding,
             'input_fingerprint': fingerprint,
         }

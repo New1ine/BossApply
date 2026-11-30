@@ -80,6 +80,15 @@ JOB_SCHEMA = {
         'read_status': {'enum': ['complete', 'provided']},
     },
 }
+LIST_SCREEN_SCHEMA = {
+    '$schema': 'https://json-schema.org/draft/2020-12/schema',
+    'type': 'object', 'additionalProperties': False,
+    'required': ['decision', 'reason'],
+    'properties': {
+        'decision': {'enum': ['skip', 'inspect_jd', 'direct_apply']},
+        'reason': {'type': 'string', 'minLength': 1, 'maxLength': 160},
+    },
+}
 
 
 def strict_json(raw):
@@ -198,3 +207,14 @@ def validate_analysis(value, request):
             seen.add(quote)
     rows = {row['rule_id']: row for row in value['results']}
     return {**copy.deepcopy(value), 'results': [copy.deepcopy(rows[rule_id]) for rule_id in expected]}
+
+
+def validate_list_screen(value):
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (ValueError, UnicodeError) as exc:
+        raise OutputError('粗筛结果不是有效的 UTF-8 JSON') from exc
+    validate_schema(value, LIST_SCREEN_SCHEMA, OutputError, '列表粗筛结果')
+    if not value['reason'].strip():
+        raise OutputError('粗筛原因不能为空白')
+    return {'decision': value['decision'], 'reason': value['reason'].strip()}

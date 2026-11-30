@@ -148,8 +148,18 @@ def normalize_config(data):
 
     cfg['filters'] = normalize_filters(cfg['filters'])
     cfg['ai'] = normalize_rule_settings(cfg['ai'])
-    cfg['analysis'] = normalize_analysis(cfg['analysis'])
-    cfg['setup'] = normalize_setup(cfg['setup'])
+    if cfg['ai']['enabled']:
+        cfg['analysis'] = normalize_analysis(cfg['analysis'])
+        cfg['setup'] = normalize_setup(cfg['setup'])
+    else:
+        try:
+            cfg['analysis'] = normalize_analysis(cfg['analysis'])
+        except ValueError:
+            cfg['analysis'] = copy.deepcopy(DEFAULTS['analysis'])
+        try:
+            cfg['setup'] = normalize_setup(cfg['setup'])
+        except ValueError:
+            cfg['setup'] = copy.deepcopy(DEFAULTS['setup'])
     return cfg
 
 
