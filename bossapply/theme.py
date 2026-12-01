@@ -23,7 +23,9 @@ NEUTRAL_BG = "#F0F2F6"
 NEUTRAL_HOVER = "#E1E6EF"
 BORDER = "#E5E9F0"
 SURFACE = "#F2F5FA"
-SEGMENT_BG = "#EEF2F8"
+SEGMENT_BG = "#E9EDF3"
+SEGMENT_HOVER = "#DFE5EE"
+SUCCESS_SOFT = "#DCFCE7"
 LOG_BG = "#EDF2F8"
 
 # Font sizes
@@ -50,6 +52,17 @@ def danger_button(parent, **kw):
     defaults = dict(fg_color=DANGER_SOFT, hover_color=DANGER_SOFT_HOVER, text_color=DANGER_TEXT)
     defaults.update(kw)
     return ctk.CTkButton(parent, **defaults)
+
+
+def segmented_button(parent, **kw):
+    defaults = dict(
+        fg_color=SEGMENT_BG, unselected_color=SEGMENT_BG,
+        unselected_hover_color=SEGMENT_HOVER,
+        selected_color=WHITE, selected_hover_color=WHITE,
+        text_color=TEXT, text_color_disabled=MUTED,
+    )
+    defaults.update(kw)
+    return ctk.CTkSegmentedButton(parent, **defaults)
 
 
 def card(parent):

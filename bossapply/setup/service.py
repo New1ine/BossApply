@@ -171,16 +171,38 @@ def download_preview(config):
             'residuals': '失败/取消可能留下服务端缓存；仅显式重试同一模型，不自动删除共享 blobs 或换模型'}
 
 
+def download_preview_by_name(config):
+    """Build download preview for either a catalog model or an arbitrary Ollama model name."""
+    options = model_config(config)
+    if not options.model:
+        raise ValueError('请先选择或输入模型名称')
+    item = candidate(options.model)
+    if item is not None:
+        return download_preview(config)
+    return {
+        'model': options.model, 'expected_digest': None, 'bytes': None,
+        'quantization': None, 'unverified': True,
+        'reason': '用户手动指定的自定义模型（未经验证）',
+        'service': options.base_url,
+        'scope': service_scope(options.base_url, config.get('setup', {}).get('service_location', 'auto')),
+        'storage': '由目标 Ollama 的 OLLAMA_MODELS 决定；远程文件保存在远程服务端',
+        'verification': '仅依赖服务端下载完成状态，未核对预设摘要',
+        'residuals': '失败/取消可能留下服务端缓存，不自动删除共享 blobs',
+    }
+
+
 class PullCancelled(InterruptedError):
     pass
 
 
 class ModelPull:
     """One user-requested stream, with socket cancellation and pinned final identity."""
-    def __init__(self, config, preview, records, progress=lambda event: None, *, runtime=None):
-        if preview != download_preview(config):
+    def __init__(self, config, preview, records, progress=lambda event: None, *, runtime=None, allow_unverified=False):
+        expected = download_preview_by_name(config) if allow_unverified else download_preview(config)
+        if preview != expected:
             raise ValueError('下载选项已变化，请重新查看版本与大小')
         self.options, self.preview, self.records, self.progress = model_config(config), preview, records, progress
+        self.allow_unverified = bool(allow_unverified and preview.get('unverified'))
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
         self.connection = None
@@ -265,15 +287,16 @@ class ModelPull:
                     self.records.write('download_progress', event)
                     check_stop(self.cancelled)
                     self.progress(event)
-            if response.length not in (None, 0) or buffer.strip() or not success or not verified:
+            if response.length not in (None, 0) or buffer.strip() or not success or (not self.allow_unverified and not verified):
                 raise RuntimeError('下载未完整结束或未报告 SHA256 校验；不视为可用')
             check_stop(self.cancelled)
             metadata = model_metadata(StopAwareAnalyzer(self.options, self.cancelled))
-            actual = metadata['selected'].get('digest', '').removeprefix('sha256:')
-            if actual != self.preview['expected_digest']:
-                raise RuntimeError('最终模型摘要与下载前展示值不符；保留服务端文件供检查，不自动接受或换模型')
-            if metadata['details'].get('details', {}).get('quantization_level') != self.preview['quantization']:
-                raise RuntimeError('服务报告量化与所选版本不符，下载不标记为已验证')
+            if not self.allow_unverified:
+                actual = metadata['selected'].get('digest', '').removeprefix('sha256:')
+                if actual != self.preview['expected_digest']:
+                    raise RuntimeError('最终模型摘要与下载前展示值不符；保留服务端文件供检查，不自动接受或换模型')
+                if metadata['details'].get('details', {}).get('quantization_level') != self.preview['quantization']:
+                    raise RuntimeError('服务报告量化与所选版本不符，下载不标记为已验证')
             check_stop(self.cancelled)
             self.records.write('download_verified', {'metadata': metadata, 'elapsed_s': time.monotonic() - started,
                                                      'verification_scope': 'server layer verification plus client manifest comparison'})
