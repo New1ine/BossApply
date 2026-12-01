@@ -11,7 +11,7 @@ import tkinter as tk
 from tkinter import messagebox
 
 import qrcode
-from PIL import ImageTk
+from PIL import Image, ImageDraw
 
 # PyInstaller's windowed executable has no standard streams. Tk libraries and
 # task logging still write to them, so provide harmless sinks before imports.
@@ -27,20 +27,21 @@ from .core import (
 )
 from .engine.adb_client import AdbClient
 from .engine.ui_probe import component_status, install_probe, uninstall_probe
+from .theme import (
+    ACCENT, ACCENT_HOVER, ACCENT_SOFT, ACCENT_SOFT_HOVER, BG, BORDER, DANGER,
+    DANGER_SOFT, DANGER_SOFT_HOVER, DANGER_TEXT, ERROR_BORDER, FS_BODY, FS_BRAND,
+    FS_CAPTION, FS_INPUT, FS_TITLE, LOG_BG, MUTED, NEUTRAL_BG, NEUTRAL_HOVER,
+    SEGMENT_BG, SUCCESS, SUCCESS_TEXT, SURFACE, TEXT, WHITE,
+    bind_dynamic_wrap, bind_textbox_scroll, card, danger_button, primary_button,
+    secondary_button, section_title,
+)
 
 ctk.set_appearance_mode("light")
 ctk.set_default_color_theme("blue")
 FONT_FAMILY = "Microsoft YaHei UI" if sys.platform == "win32" else "Noto Sans CJK SC"
 ctk.ThemeManager.theme["CTkFont"]["family"] = FONT_FAMILY
-ctk.ThemeManager.theme["CTkFont"]["size"] = 14
+ctk.ThemeManager.theme["CTkFont"]["size"] = FS_INPUT
 
-BG = "#F5F7FB"
-WHITE = "#FFFFFF"
-TEXT = "#162033"
-MUTED = "#4B5563"
-ACCENT = "#2563EB"
-SUCCESS = "#16A34A"
-BORDER = "#E5E9F0"
 DAILY_GOAL = 150
 NAV_TABS = ("投递任务", "AI 服务与模型", "系统设置")
 PROBE_ACTIONS = {
@@ -52,36 +53,54 @@ PROBE_ACTIONS = {
 class ProgressRing(ctk.CTkFrame):
     """Compact circular progress ring for daily delivery count (full at DAILY_GOAL)."""
 
+    _SIZE = 26
+    _SUPERSAMPLE = 4
+
     def __init__(self, parent, goal=DAILY_GOAL):
         super().__init__(parent, fg_color="#F2F6FF", corner_radius=10, height=36)
         self.goal = goal
         self._count = -1
-        self.canvas = tk.Canvas(self, width=26, height=26, bg="#F2F6FF",
-                                highlightthickness=0, borderwidth=0)
-        self.canvas.pack(side="left", padx=(10, 6), pady=5)
+        self._ring_image = None
+        self.ring_label = ctk.CTkLabel(self, text="", width=self._SIZE, height=self._SIZE,
+                                       fg_color="transparent")
+        self.ring_label.pack(side="left", padx=(10, 6), pady=5)
         self.label = ctk.CTkLabel(self, text="今日投递 0 / 150", text_color=TEXT,
                                   font=ctk.CTkFont(size=13, weight="bold"))
         self.label.pack(side="left", padx=(0, 12), pady=5)
         self.set_count(0)
 
+    def _render_ring(self, ratio, color):
+        s = self._SIZE * self._SUPERSAMPLE
+        pad = 3 * self._SUPERSAMPLE
+        width = 3 * self._SUPERSAMPLE
+        img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        bbox = (pad, pad, s - pad - 1, s - pad - 1)
+        draw.ellipse(bbox, outline="#D7E2F5", width=width)
+        if ratio is not None:
+            if ratio >= 1.0:
+                draw.ellipse(bbox, outline=color, width=width)
+            elif ratio > 0:
+                draw.arc(bbox, start=-90, end=-90 + 360.0 * ratio, fill=color, width=width)
+        scale = ctk.ScalingTracker.get_widget_scaling(self) or 1.0
+        target = max(self._SIZE, int(round(self._SIZE * scale)))
+        if target < s:
+            img = img.resize((target, target), Image.LANCZOS)
+        return ctk.CTkImage(light_image=img, size=(self._SIZE, self._SIZE))
+
     def set_count(self, count):
         if count == self._count:
             return
         self._count = count
-        self.canvas.delete("all")
-        # Track ring
-        self.canvas.create_oval(3, 3, 23, 23, outline="#D7E2F5", width=3)
         if count is None:
+            self._ring_image = self._render_ring(None, MUTED)
+            self.ring_label.configure(image=self._ring_image)
             self.label.configure(text="今日投递 不可用", text_color=MUTED)
             return
         ratio = max(0.0, min(1.0, count / self.goal))
         color = SUCCESS if count >= self.goal else ACCENT
-        if ratio >= 1.0:
-            self.canvas.create_oval(3, 3, 23, 23, outline=color, width=3)
-        elif ratio > 0:
-            extent = -360.0 * ratio
-            self.canvas.create_arc(3, 3, 23, 23, start=90, extent=extent,
-                                   style="arc", outline=color, width=3)
+        self._ring_image = self._render_ring(ratio, color)
+        self.ring_label.configure(image=self._ring_image)
         self.label.configure(text=f"今日投递 {count} / {self.goal}", text_color=color if count > 0 else TEXT)
 
     def cget(self, attribute_name):
@@ -96,6 +115,8 @@ class TagEditor(ctk.CTkFrame):
         self.chips = {}
         self.parse_value = parse_value
         self.on_change = on_change
+        self._active = True
+        self._last_layout = None
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x")
@@ -103,12 +124,10 @@ class TagEditor(ctk.CTkFrame):
                                   border_color=BORDER, fg_color=WHITE, text_color=TEXT)
         self.entry.pack(side="left", fill="x", expand=True, padx=(0, 7))
         self.entry.bind("<Return>", self.add_entry)
-        self.add_button = ctk.CTkButton(row, text="添加", width=50, height=32, fg_color="#EAF1FF",
-                                        hover_color="#D9E7FF", text_color=ACCENT,
-                                        command=self.add_entry)
+        self.add_button = secondary_button(row, text="添加", width=50, height=32, command=self.add_entry)
         self.add_button.pack(side="right")
 
-        self.tag_area = tk.Frame(self, bg=WHITE, height=1)
+        self.tag_area = ctk.CTkFrame(self, fg_color="transparent", height=1)
         self.tag_area.pack(fill="x", pady=(4, 0))
         self.tag_area.bind("<Configure>", self._layout_tags)
 
@@ -131,12 +150,12 @@ class TagEditor(ctk.CTkFrame):
         key = str(value).casefold()
         if key in self.chips:
             return
-        chip = tk.Button(self.tag_area, text=f"{value}  ×", font=(FONT_FAMILY, 10),
-                         bg="#EAF1FF", activebackground="#D9E7FF", fg=ACCENT,
-                         activeforeground=ACCENT, relief="flat", borderwidth=0,
-                         highlightthickness=0, padx=8, pady=3, cursor="hand2",
-                         command=lambda: self._remove_tag(key))
+        chip = secondary_button(
+            self.tag_area, text=f"{value}  ×", height=26, width=10, corner_radius=8,
+            font=ctk.CTkFont(size=FS_CAPTION), state="normal" if self._active else "disabled",
+            command=lambda k=key: self._remove_tag(k))
         self.chips[key] = (value, chip)
+        self._last_layout = None
         self._layout_tags()
         if notify and self.on_change is not None:
             self.on_change()
@@ -144,6 +163,7 @@ class TagEditor(ctk.CTkFrame):
     def _remove_tag(self, key):
         _, chip = self.chips.pop(key)
         chip.destroy()
+        self._last_layout = None
         self._layout_tags()
         if self.on_change is not None:
             self.on_change()
@@ -152,6 +172,7 @@ class TagEditor(ctk.CTkFrame):
         return [value for value, _ in self.chips.values()]
 
     def set_active(self, active):
+        self._active = bool(active)
         state = 'normal' if active else 'disabled'
         self.entry.configure(state=state)
         self.add_button.configure(state=state)
@@ -162,17 +183,27 @@ class TagEditor(ctk.CTkFrame):
         width = self.tag_area.winfo_width()
         if width <= 1:
             return
-        x = y = row_height = 0
+        layout_key = (width, tuple(self.chips.keys()))
+        if layout_key == self._last_layout:
+            return
+        self._last_layout = layout_key
         for _, chip in self.chips.values():
-            chip.configure(wraplength=max(1, width - 20))
-            chip_width = min(chip.winfo_reqwidth(), width)
-            chip_height = chip.winfo_reqheight()
-            if x and x + chip_width > width:
-                x, y, row_height = 0, y + row_height + 5, 0
-            chip.place(x=x, y=y, width=chip_width)
-            x += chip_width + 5
-            row_height = max(row_height, chip_height)
-        self.tag_area.configure(height=max(1, y + row_height))
+            chip.grid_forget()
+        if not self.chips:
+            self.tag_area.configure(height=1)
+            return
+        scale = ctk.ScalingTracker.get_widget_scaling(self.tag_area) or 1.0
+        gap = int(round(5 * scale))
+        row = col = x = 0
+        for _, chip in self.chips.values():
+            chip_width = chip.winfo_reqwidth()
+            if col > 0 and x + chip_width > width:
+                row += 1
+                col = 0
+                x = 0
+            chip.grid(row=row, column=col, sticky="w", padx=(0, 5), pady=(0, 5))
+            x += chip_width + gap
+            col += 1
 
 
 class KeywordFilter(ctk.CTkFrame):
@@ -197,10 +228,9 @@ class CompactIndexChips(ctk.CTkFrame):
         self._chip_buttons = []
         self._adding = False
 
-        self.add_toggle = ctk.CTkButton(
+        self.add_toggle = secondary_button(
             self, text="+", width=28, height=28, corner_radius=14,
-            fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-            font=ctk.CTkFont(size=15, weight="bold"), command=self._open_add)
+            font=ctk.CTkFont(size=FS_TITLE, weight="bold"), command=self._open_add)
         self.add_toggle.pack(side="left")
 
         self.add_box = tk.Frame(self, bg=WHITE, height=28)
@@ -210,9 +240,8 @@ class CompactIndexChips(ctk.CTkFrame):
         self.add_entry.pack(side="left", padx=(0, 4))
         self.add_entry.bind("<Return>", self._commit_add)
         self.add_entry.bind("<Escape>", lambda _e: self._close_add())
-        self.add_ok = ctk.CTkButton(
+        self.add_ok = primary_button(
             self.add_box, text="✓", width=28, height=28, corner_radius=14,
-            fg_color=ACCENT, hover_color="#1D4ED8", text_color=WHITE,
             command=self._commit_add)
         self.add_ok.pack(side="left")
 
@@ -380,8 +409,7 @@ class Desktop(ctk.CTk):
         cfg = read_config() if cfg is None else normalize_config(cfg)
         super().__init__(fg_color=BG)
         self.title("BossApply")
-        self.geometry("860x770")
-        self.minsize(740, 640)
+        self._apply_initial_geometry()
         self.cfg = cfg
         self.events = queue.Queue()
         self.device_choices = {}  # display string -> (serial, port)
@@ -391,14 +419,23 @@ class Desktop(ctk.CTk):
         self.closing = False
         self._loading = True
         self._autosave_id = None
+        self._status_clear_id = None
         self._qr_refresh_id = None
         self._qr_cancel = None
+        self._entry_widgets = {}
+        self._invalid_entries = set()
         self._component_status = None  # None | 'missing' | 'outdated' | 'latest'
         self._automatic_reader_device = None
         self._last_log_count = 0
         self._last_logs = []
         self._last_result = "idle"
         self._last_controls = None
+        self._last_resume_visible = False
+        self._last_resume_notice = ''
+        self._last_progress_count = None
+        self._last_resume_btn_text = None
+        self._last_bar_value = None
+        self._last_progress_label = None
         self.setup_panel = None
         self._setup_ready_key = None
         self._init_ui()
@@ -409,15 +446,46 @@ class Desktop(ctk.CTk):
         self._update_today_success(state['today_success'])
         self.after(250, self._poll)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        self._bind_shortcuts()
+
+    def _bind_shortcuts(self):
+        def _on_ctrl_enter(_event=None):
+            self.start()
+            return "break"
+
+        def _on_escape(_event=None):
+            if CONTROLLER.snapshot()['running']:
+                self.stop()
+                return "break"
+            return None
+
+        self.bind("<Control-Return>", _on_ctrl_enter)
+        self.bind("<Control-KP_Enter>", _on_ctrl_enter)
+        self.bind("<Escape>", _on_escape)
+        for textbox in (self.expectations_box, self.logs):
+            textbox._textbox.bind("<Control-Return>", _on_ctrl_enter)
+            textbox._textbox.bind("<Control-KP_Enter>", _on_ctrl_enter)
+
+    def _apply_initial_geometry(self):
+        scale = ctk.ScalingTracker.get_window_scaling(self) or 1.0
+        screen_w = self.winfo_screenwidth()
+        screen_h = self.winfo_screenheight()
+        logical_w = screen_w / scale
+        logical_h = screen_h / scale
+        width = max(480, int(min(860, logical_w * 0.92)))
+        height = max(420, int(min(770, logical_h * 0.88)))
+        min_w = min(740, width)
+        min_h = min(640, height)
+        pos_x = max(0, int((screen_w - round(width * scale)) // 2))
+        pos_y = max(0, int((screen_h - round(height * scale)) // 2))
+        self.minsize(min_w, min_h)
+        self.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
 
     def _card(self, parent):
-        frame = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=14, border_width=1, border_color=BORDER)
-        frame.pack(fill="x", pady=(0, 12))
-        return frame
+        return card(parent)
 
     def _header(self, parent, label):
-        ctk.CTkLabel(parent, text=label, font=ctk.CTkFont(size=15, weight="bold"),
-                     text_color=TEXT).pack(anchor="w", padx=18, pady=(14, 8))
+        section_title(parent, label)
 
     def _entry(self, parent, label, width=150, show=None, *, autosave=False, expand=True, placeholder=None, on_return=None):
         box = ctk.CTkFrame(parent, fg_color="transparent")
@@ -452,6 +520,7 @@ class Desktop(ctk.CTk):
             kwargs['placeholder_text'] = placeholder
         entry = ctk.CTkEntry(field, **kwargs)
         entry.pack(side="left")
+        self._entry_widgets[id(var)] = entry
         if commit is not None:
             entry.bind("<FocusOut>", commit)
             entry.bind("<Return>", lambda e: (commit(e), self._blur_and_save()))
@@ -518,9 +587,7 @@ class Desktop(ctk.CTk):
             text_color=TEXT, dropdown_fg_color=WHITE, dropdown_text_color=TEXT,
             command=self._check_device_component)
         self.device_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.scan_btn = ctk.CTkButton(dev_row, text="检测设备", width=96, height=34,
-                                      fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-                                      command=self.detect)
+        self.scan_btn = secondary_button(dev_row, text="检测设备", width=96, height=34, command=self.detect)
         self.scan_btn.pack(side="left")
 
         # --- Card 2: 运行模式与筛选规则（模式与薪资同处上层） ---
@@ -533,10 +600,10 @@ class Desktop(ctk.CTk):
         self.run_mode = tk.StringVar(master=self, value='普通投递')
         self.mode_menu = ctk.CTkSegmentedButton(
             mode_top, values=['普通投递', 'AI 投递'], variable=self.run_mode,
-            command=self._mode_changed, height=36, width=260,
-            fg_color="#EEF2F8", unselected_color="#EEF2F8", unselected_hover_color="#E2E9F5",
-            selected_color=ACCENT, selected_hover_color="#1D4ED8",
-            text_color=TEXT, font=ctk.CTkFont(size=14, weight="bold"))
+            command=self._mode_changed, height=36,
+            fg_color=SEGMENT_BG, unselected_color=SEGMENT_BG, unselected_hover_color="#E2E9F5",
+            selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+            text_color=TEXT, font=ctk.CTkFont(size=FS_INPUT, weight="bold"))
         self.mode_menu.pack(side="left")
 
         target_box = ctk.CTkFrame(mode_top, fg_color="transparent")
@@ -567,6 +634,9 @@ class Desktop(ctk.CTk):
 
         # --- Ordinary Mode Panel (关键词筛选) ---
         self.ordinary_panel = ctk.CTkFrame(mode_card, fg_color="transparent")
+        self.ordinary_ai_hint = ctk.CTkLabel(
+            self.ordinary_panel, text='AI 投递模式下仅"排除关键词"生效',
+            text_color=MUTED, font=ctk.CTkFont(size=12), anchor="w")
         filters = ctk.CTkTabview(self.ordinary_panel, height=122, anchor="nw", fg_color="transparent",
                                  segmented_button_fg_color="#F2F5FA",
                                  segmented_button_unselected_color="#F2F5FA",
@@ -598,13 +668,11 @@ class Desktop(ctk.CTk):
         self.model_label = ctk.CTkLabel(model_bar_inner, text='', text_color=TEXT,
                                         font=ctk.CTkFont(size=13), anchor='w')
         self.model_label.pack(side="left", fill="x", expand=True)
-        self.setup_button = ctk.CTkButton(model_bar_inner, text='管理模型与服务', height=30, width=124,
-                                          corner_radius=8, fg_color=ACCENT, hover_color="#1D4ED8",
-                                          command=self.open_ai_setup)
+        self.setup_button = primary_button(model_bar_inner, text='管理模型与服务', height=30, width=124,
+                                           corner_radius=8, command=self.open_ai_setup)
         self.setup_button.pack(side="left", padx=(8, 6))
-        self.analysis_log_button = ctk.CTkButton(model_bar_inner, text='分析日志', height=30, width=82,
-                                                 corner_radius=8, fg_color="#EAF1FF", hover_color="#D9E7FF",
-                                                 text_color=ACCENT, command=self.open_analysis_log)
+        self.analysis_log_button = secondary_button(model_bar_inner, text='分析日志', height=30, width=82,
+                                                    corner_radius=8, command=self.open_analysis_log)
         self.analysis_log_button.pack(side="left")
 
         ctk.CTkLabel(self.ai_fields, text='岗位预期（描述目标岗位方向、必须满足的条件和希望避开的类型）',
@@ -613,6 +681,7 @@ class Desktop(ctk.CTk):
                                                border_width=1, border_color=BORDER,
                                                fg_color=WHITE, text_color=TEXT)
         self.expectations_box.pack(fill='x', padx=18, pady=(0, 10))
+        bind_textbox_scroll(self.expectations_box)
         self.expectations_box.bind("<KeyRelease>", lambda _e: self._schedule_autosave())
         self.expectations_box.bind("<FocusOut>", lambda _e: self._schedule_autosave())
 
@@ -664,21 +733,20 @@ class Desktop(ctk.CTk):
         # --- Actions + Progress + Live Logs ---
         actions = ctk.CTkFrame(content, fg_color="transparent")
         actions.pack(fill="x", pady=(2, 8))
-        self.start_btn = ctk.CTkButton(actions, text="开始投递", height=42, corner_radius=9,
-                                       fg_color=ACCENT, hover_color="#1D4ED8",
-                                       font=ctk.CTkFont(size=14, weight="bold"), command=self.start)
+        self.start_btn = primary_button(actions, text="开始投递", height=42, corner_radius=9,
+                                        font=ctk.CTkFont(size=FS_INPUT, weight="bold"), command=self.start)
         self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 9))
-        self.resume_btn = ctk.CTkButton(actions, text="继续投递", height=42, corner_radius=9,
-                                        fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-                                        command=self.resume)
+        self.resume_btn = secondary_button(actions, text="继续投递", height=42, corner_radius=9,
+                                           command=self.resume)
         self.resume_btn.pack(side="left", fill="x", expand=True, padx=(0, 9))
         self.stop_btn = ctk.CTkButton(actions, text="停止", height=42, width=96, corner_radius=9,
-                                      fg_color="#F0F2F6", hover_color="#E1E6EF", text_color=TEXT,
+                                      fg_color=NEUTRAL_BG, hover_color=NEUTRAL_HOVER, text_color=TEXT,
                                       command=self.stop)
         self.stop_btn.pack(side="left")
 
         self.resume_notice = ctk.CTkLabel(content, text='', text_color=MUTED,
                                           wraplength=760, justify='left', anchor='w')
+        bind_dynamic_wrap(self.resume_notice, content, pad=24)
         progress = ctk.CTkFrame(content, fg_color="transparent")
         progress.pack(fill="x", pady=(0, 6))
         self.progress_label = ctk.CTkLabel(progress, text="就绪", text_color=MUTED)
@@ -690,9 +758,10 @@ class Desktop(ctk.CTk):
         self.bar = ctk.CTkProgressBar(content, height=7, progress_color=ACCENT, fg_color="#DDE5F2")
         self.bar.pack(fill="x", pady=(0, 10))
         self.bar.set(0)
-        self.logs = ctk.CTkTextbox(content, height=110, font=ctk.CTkFont(size=13), text_color=TEXT,
-                                   fg_color="#EDF2F8", corner_radius=9, wrap="word")
+        self.logs = ctk.CTkTextbox(content, height=110, font=ctk.CTkFont(size=FS_BODY), text_color=TEXT,
+                                   fg_color=LOG_BG, corner_radius=9, wrap="word")
         self.logs.pack(fill="x", pady=(0, 8))
+        bind_textbox_scroll(self.logs)
         self.logs.configure(state="disabled")
 
     def _build_system_page(self, content):
@@ -710,15 +779,15 @@ class Desktop(ctk.CTk):
 
         # Left column: QR code (always displayed & auto-refreshed when on 系统设置)
         qr_col = ctk.CTkFrame(wifi_body, fg_color="#F5F7FB", corner_radius=10,
-                              border_width=1, border_color=BORDER, width=168, height=168)
+                              border_width=1, border_color=BORDER)
         qr_col.pack(side="left", padx=(0, 16), anchor="n")
-        qr_col.pack_propagate(False)
         self.qr_area = ctk.CTkFrame(qr_col, fg_color="transparent")
-        self.qr_image_label = tk.Label(self.qr_area, bg="white", borderwidth=0)
-        self.qr_image_label.pack(pady=(8, 4))
+        self.qr_image_label = ctk.CTkLabel(self.qr_area, text="", width=144, height=144,
+                                           fg_color=WHITE, corner_radius=6)
+        self.qr_image_label.pack(pady=(0, 4))
         ctk.CTkLabel(self.qr_area, text="扫码配对", text_color=MUTED,
                      font=ctk.CTkFont(size=12)).pack()
-        self.qr_area.pack(expand=True)
+        self.qr_area.pack(padx=12, pady=(10, 8))
 
         # Right column: Pairing code & direct IP connect
         manual_col = ctk.CTkFrame(wifi_body, fg_color="transparent")
@@ -764,9 +833,8 @@ class Desktop(ctk.CTk):
         actions.pack(fill="x", padx=18, pady=(0, 12))
         self.probe_actions = {}
         for kind, (title, *_) in PROBE_ACTIONS.items():
-            control = ctk.CTkButton(actions, text=title, width=96, height=32,
-                                    fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-                                    command=lambda action=kind: self._run_probe_action(action))
+            control = secondary_button(actions, text=title, width=96, height=32,
+                                       command=lambda action=kind: self._run_probe_action(action))
             control.pack(side="left", padx=(0, 8))
             self.probe_actions[kind] = control
         self.probe_hint = ctk.CTkLabel(actions, text="连接手机后自动比对组件版本。",
@@ -898,19 +966,69 @@ class Desktop(ctk.CTk):
         self.focus_set()
         self._flush_autosave()
 
+    def _clear_invalid_borders(self):
+        for entry in list(self._invalid_entries):
+            try:
+                entry.configure(border_color=BORDER)
+            except tk.TclError:
+                pass
+        self._invalid_entries.clear()
+
+    def _mark_invalid_fields(self, err):
+        self._clear_invalid_borders()
+        msg = str(err)
+        targets = []
+        # Check target limit
+        try:
+            normalize_delivery_target(self.limit.get())
+        except ValueError:
+            targets.append(self.limit)
+        # Check salary fields
+        for key, var in self.salary_fields.items():
+            raw = var.get().strip()
+            if raw:
+                try:
+                    val = float(raw)
+                    if val < 0:
+                        targets.append(var)
+                except ValueError:
+                    targets.append(var)
+        if not targets and any(word in msg for word in ('薪资', '日薪', '月薪')):
+            targets.extend(var for var in self.salary_fields.values() if var.get().strip())
+        # Check AI pass threshold
+        try:
+            threshold = float(self.ai_threshold.get())
+            if not (0 <= threshold <= 100):
+                targets.append(self.ai_threshold)
+        except ValueError:
+            targets.append(self.ai_threshold)
+        if not targets and any(word in msg for word in ('通过分数', '阈值', 'threshold')):
+            targets.append(self.ai_threshold)
+        if not targets and any(word in msg for word in ('目标', '份数')):
+            targets.append(self.limit)
+        for var in targets:
+            entry = self._entry_widgets.get(id(var))
+            if entry is not None:
+                entry.configure(border_color=ERROR_BORDER)
+                self._invalid_entries.add(entry)
+
     def _autosave(self):
         self._autosave_id = None
         if self._loading or self.closing:
             return
         try:
             cfg = self._make_config()
+            self._clear_invalid_borders()
             if cfg == self.cfg:
                 return
             write_config(cfg)
             self.cfg = cfg
-            self._set_status("✓ 已自动保存", "#188264")
-        except (ValueError, OSError):
-            self._set_status("输入尚未完成（未保存）", MUTED)
+            self._set_status("✓ 已自动保存", SUCCESS_TEXT)
+        except ValueError as err:
+            self._mark_invalid_fields(err)
+            self._set_status(f"未保存：{err}", DANGER)
+        except OSError as err:
+            self._set_status(f"未保存：{err}", DANGER)
 
     def _load(self):
         self._loading = True
@@ -968,8 +1086,11 @@ class Desktop(ctk.CTk):
         if enabled:
             self.ordinary_panel.pack_forget()
             self.ai_fields.pack(fill='x')
+            self.ordinary_ai_hint.pack(anchor="w", padx=18, pady=(0, 4), before=self.keyword_tabs)
+            self.ordinary_panel.pack(fill='x')
         else:
             self.ai_fields.pack_forget()
+            self.ordinary_ai_hint.pack_forget()
             self.ordinary_panel.pack(fill='x')
         self.start_btn.configure(text='开始投递')
         self._model_label()
@@ -1001,7 +1122,7 @@ class Desktop(ctk.CTk):
             if readable.is_file():
                 target = readable
         if not target.exists():
-            self._set_status('暂无分析日志；AI 海投运行后会自动记录。')
+            self._set_status('暂无分析日志；AI 投递运行后会自动记录。')
             return
         if sys.platform == 'win32':
             try:
@@ -1043,8 +1164,28 @@ class Desktop(ctk.CTk):
         else:
             self.image_area.pack_forget()
 
-    def _set_status(self, text, color=MUTED):
+    def _cancel_status_clear(self):
+        if self._status_clear_id is not None:
+            try:
+                self.after_cancel(self._status_clear_id)
+            except tk.TclError:
+                pass
+            self._status_clear_id = None
+
+    def _set_status(self, text, color=MUTED, *, auto_clear=None):
+        self._cancel_status_clear()
         self.status.configure(text=text, text_color=color)
+        if auto_clear is None:
+            auto_clear = bool(text) and (
+                text.startswith("✓") or text == "模型设置已保存" or color == SUCCESS_TEXT
+            )
+        if auto_clear and not self.closing:
+            self._status_clear_id = self.after(3000, self._clear_status)
+
+    def _clear_status(self):
+        self._status_clear_id = None
+        if not self.closing:
+            self.status.configure(text="", text_color=MUTED)
 
     def _choose_reader_manually(self):
         self._automatic_reader_device = None
@@ -1090,7 +1231,11 @@ class Desktop(ctk.CTk):
         if self.setup_panel is not None:
             self.setup_panel.set_controls_enabled(not task_busy)
         self.resume_btn.configure(state='normal' if can_resume else 'disabled')
-        self.stop_btn.configure(state='normal' if state['running'] and not state['stopping'] else 'disabled')
+        stop_active = state['running'] and not state['stopping']
+        if stop_active:
+            self.stop_btn.configure(state='normal', fg_color=DANGER_SOFT, hover_color=DANGER_SOFT_HOVER, text_color=DANGER_TEXT)
+        else:
+            self.stop_btn.configure(state='disabled', fg_color=NEUTRAL_BG, hover_color=NEUTRAL_HOVER, text_color=TEXT)
         for kind, control in self.probe_actions.items():
             if kind == 'probe_install' and self._component_status == 'latest':
                 control.configure(state='disabled')
@@ -1175,11 +1320,14 @@ class Desktop(ctk.CTk):
         try:
             cfg = self._device_config()
             name, password, payload = AdbClient.qr_credentials()
-            qr = qrcode.QRCode(box_size=4, border=2)
+            qr = qrcode.QRCode(box_size=10, border=2)
             qr.add_data(payload)
             qr.make(fit=True)
             image = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-            qr_image = ImageTk.PhotoImage(image)
+            scale = ctk.ScalingTracker.get_widget_scaling(self.qr_image_label) or 1.0
+            target_px = max(144, int(round(144 * scale)))
+            image = image.resize((target_px, target_px), Image.NEAREST)
+            qr_image = ctk.CTkImage(light_image=image, size=(144, 144))
         except (ValueError, OSError) as err:
             if not silent_error:
                 messagebox.showwarning("扫码配对", str(err), parent=self)
@@ -1213,7 +1361,7 @@ class Desktop(ctk.CTk):
             self._qr_cancel = None
 
     def _hide_qr(self):
-        self.qr_image_label.configure(image='')
+        self.qr_image_label.configure(image=None)
         self.qr_image = None
 
     @staticmethod
@@ -1279,8 +1427,6 @@ class Desktop(ctk.CTk):
             cfg['image'].update(album=self.album.get().strip() or 'My Documents',
                                 indices=self.photo_indices.values(), original=bool(self.original.get()))
         for kind, keyword_filter in self.keyword_filters.items():
-            if not (self.ai_enabled.get() and kind in ('include', 'require_include')):
-                keyword_filter.tags.commit_entry()
             cfg['filters'][f'{kind}_enabled'] = keyword_filter.enabled.get()
             cfg['filters'][f'{kind}_keywords'] = keyword_filter.tags.values()
         for key, variable in self.salary_fields.items():
@@ -1291,7 +1437,10 @@ class Desktop(ctk.CTk):
         cfg['ai']['expectations'] = self.expectations_box.get('1.0', 'end-1c').strip()
         cfg['ai']['list_screening'] = bool(self.ai_list_screening.get())
         cfg['ai']['fast_apply_on_clear_match'] = bool(self.ai_list_screening.get() and self.ai_fast_apply.get())
-        cfg['ai']['scoring']['pass_threshold'] = float(self.ai_threshold.get())
+        try:
+            cfg['ai']['scoring']['pass_threshold'] = float(self.ai_threshold.get())
+        except ValueError as err:
+            raise ValueError("通过分数必须是数字") from err
         if self.setup_panel is not None:
             self.setup_panel.export_settings(cfg)
         else:
@@ -1300,9 +1449,16 @@ class Desktop(ctk.CTk):
             cfg['analysis']['think'] = {'关闭': False, '开启': True, '模型默认': None}[self.ai_think.get()]
         return normalize_config(cfg)
 
+    def _commit_keyword_entries(self):
+        for kind, keyword_filter in self.keyword_filters.items():
+            if not (self.ai_enabled.get() and kind in ('include', 'require_include')):
+                keyword_filter.tags.commit_entry()
+
     def save(self, quiet=False):
         try:
+            self._commit_keyword_entries()
             cfg = self._make_config()
+            self._clear_invalid_borders()
             write_config(cfg)
             self.cfg = cfg
             self._loading = True
@@ -1363,7 +1519,7 @@ class Desktop(ctk.CTk):
             messagebox.showerror("无法启动投递", str(err), parent=self)
             return
         if started:
-            self._set_status("正在运行", ACCENT)
+            self._set_status("")
             self._last_log_count = 0
             self._last_logs = []
             self._last_result = 'running'
@@ -1386,7 +1542,7 @@ class Desktop(ctk.CTk):
             messagebox.showerror("无法继续投递", str(err), parent=self)
             return
         if resumed:
-            self._set_status("正在继续本次任务", ACCENT)
+            self._set_status("")
             self._last_result = 'running'
             self._update_controls(CONTROLLER.snapshot())
 
@@ -1521,12 +1677,16 @@ class Desktop(ctk.CTk):
         self._last_logs = logs
 
     def _poll(self):
-        try:
-            event = self.events.get_nowait()
-        except queue.Empty:
-            pass
-        else:
+        while True:
+            try:
+                event = self.events.get_nowait()
+            except queue.Empty:
+                break
             self._handle_device_result(*event)
+            if self.closing or not self.winfo_exists():
+                break
+        if not self.winfo_exists():
+            return
         state = CONTROLLER.snapshot()
         setup_busy = (self.setup_panel is not None and self.setup_panel.worker is not None
                       and self.setup_panel.worker.is_alive())
@@ -1541,10 +1701,16 @@ class Desktop(ctk.CTk):
             mode = {'delivery': '普通投递', 'ai_delivery': 'AI 投递', 'analysis': '只分析'}.get(state['mode'], '投递')
             threshold = (state.get('resume_settings') or {}).get('pass_threshold')
             original = mode + (f'，阈值 {threshold:g}' if threshold is not None else '')
-            self.resume_notice.configure(text=f'暂停任务：{original}。继续沿用原任务设置；修改后请点“开始”创建新任务。')
-            self.resume_notice.pack(fill='x', pady=(0, 8), before=self.progress_label.master)
-        else:
+            notice = f'暂停任务：{original}。继续沿用原任务设置；修改后请点“开始投递”创建新任务。'
+            if notice != self._last_resume_notice:
+                self.resume_notice.configure(text=notice)
+                self._last_resume_notice = notice
+            if not self._last_resume_visible:
+                self.resume_notice.pack(fill='x', pady=(0, 8), before=self.progress_label.master)
+                self._last_resume_visible = True
+        elif self._last_resume_visible:
             self.resume_notice.pack_forget()
+            self._last_resume_visible = False
         analysis = state.get('mode') == 'analysis'
         n, limit = state['checked'] if analysis else state['done'], state['limit']
         counts = state.get('analysis_counts', {})
@@ -1553,20 +1719,30 @@ class Desktop(ctk.CTk):
         if state.get('mode') == 'ai_delivery':
             text = (f"已投递 {n} / {limit} · 已检查 {state['checked']} · "
                     f"跳过 {counts.get('skip', 0)} · 失败 {counts.get('failure', 0)}")
-        self.progress_count.configure(text=text)
-        self.resume_btn.configure(text='继续只分析' if analysis else '继续投递')
-        self.bar.set(n / limit if limit else 0)
+        if text != self._last_progress_count:
+            self.progress_count.configure(text=text)
+            self._last_progress_count = text
+        resume_text = '继续只分析' if analysis else '继续投递'
+        if resume_text != self._last_resume_btn_text:
+            self.resume_btn.configure(text=resume_text)
+            self._last_resume_btn_text = resume_text
+        bar_value = n / limit if limit else 0
+        if bar_value != self._last_bar_value:
+            self.bar.set(bar_value)
+            self._last_bar_value = bar_value
         if state['stopping']:
-            self.progress_label.configure(text="正在停止…")
+            progress_text = "正在停止…"
         elif state['running']:
-            self.progress_label.configure(text="正在只分析…" if analysis else "正在投递…")
+            progress_text = "正在只分析…" if analysis else "正在投递…"
         else:
-            status = {'complete': '任务完成', 'stopped': '已停止', 'error': '执行中断'}.get(state['result'], '就绪')
+            progress_text = {'complete': '任务完成', 'stopped': '已停止', 'error': '执行中断'}.get(state['result'], '就绪')
             if state['can_resume']:
-                status += "，可继续分析" if analysis else "，可继续投递"
-            self.progress_label.configure(text=status)
+                progress_text += "，可继续分析" if analysis else "，可继续投递"
             if self._last_result == 'running' and state['result'] in ('complete', 'stopped', 'error'):
-                self._set_status(status)
+                self._set_status("")
+        if progress_text != self._last_progress_label:
+            self.progress_label.configure(text=progress_text)
+            self._last_progress_label = progress_text
         self._last_result = state['result']
         self._update_logs(state)
         self.after(350, self._poll)
@@ -1574,6 +1750,7 @@ class Desktop(ctk.CTk):
     def _close(self):
         self.closing = True
         self.cancel_qr_pairing()
+        self._cancel_status_clear()
         if self._autosave_id is not None:
             try:
                 self.after_cancel(self._autosave_id)

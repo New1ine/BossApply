@@ -22,13 +22,12 @@ from ..analysis.desktop import digest
 from ..analysis.contracts import AnalysisError
 from ..analysis.settings import normalize_analysis
 from ..diagnostics import Records
+from ..theme import (
+    ACCENT, BG, BORDER, FS_BODY, FS_CAPTION, FS_INPUT, FS_TITLE, LOG_BG, MUTED,
+    SURFACE, TEXT, WHITE, bind_dynamic_wrap, bind_textbox_scroll, card,
+    danger_button, primary_button, secondary_button,
+)
 
-BG = "#F5F7FB"
-WHITE = "#FFFFFF"
-TEXT = "#162033"
-MUTED = "#4B5563"
-ACCENT = "#2563EB"
-BORDER = "#E5E9F0"
 THINK_TO_LABEL = {False: '关闭', True: '开启', None: '模型默认'}
 LABEL_TO_THINK = {v: k for k, v in THINK_TO_LABEL.items()}
 MODEL_LABELS = {
@@ -53,7 +52,7 @@ def size(value):
 
 
 def report_summary(report):
-    text = {'ready': '服务已连接，已找到模型。点击“检测并应用模型”保存。',
+    text = {'ready': '服务已连接，已找到模型。点击“检测并应用”保存。',
             'model_missing': '当前服务未安装所选模型，请下载或更换。',
             'model_not_selected': '请选择模型。',
             'incompatible': '该模型不支持文本分析，请更换。',
@@ -146,51 +145,52 @@ class SetupPanel(ctk.CTkFrame):
         self._suspend_traces = False
 
         # --- Card 1: 模型选择与服务操作 ---
-        model_card = self._card(self)
+        model_card = card(self)
         top = ctk.CTkFrame(model_card, fg_color="transparent")
         top.pack(fill="x", padx=18, pady=(14, 4))
-        ctk.CTkLabel(top, text="模型选择", font=ctk.CTkFont(size=15, weight="bold"),
+        ctk.CTkLabel(top, text="模型选择", font=ctk.CTkFont(size=FS_TITLE, weight="bold"),
                      text_color=TEXT).pack(side="left")
-        ctk.CTkLabel(top, text="仅 AI 海投需要，普通海投无需配置",
-                     font=ctk.CTkFont(size=12), text_color=MUTED).pack(side="right")
+        ctk.CTkLabel(top, text="仅 AI 投递需要，普通投递无需配置",
+                     font=ctk.CTkFont(size=FS_CAPTION), text_color=MUTED).pack(side="right")
 
-        ctk.CTkLabel(
+        steps_label = ctk.CTkLabel(
             model_card,
             text="使用步骤：① 选择模型 → ② 若未安装可点击“下载此模型” → ③ 点击“检测并应用”，完成后切回“投递任务”即可。",
-            font=ctk.CTkFont(size=12), text_color=MUTED, anchor="w", justify="left", wraplength=760,
-        ).pack(fill="x", padx=18, pady=(0, 8))
+            font=ctk.CTkFont(size=FS_CAPTION), text_color=MUTED, anchor="w", justify="left", wraplength=760,
+        )
+        steps_label.pack(fill="x", padx=18, pady=(0, 8))
+        bind_dynamic_wrap(steps_label, model_card, pad=36)
 
         # Keep search_query var for programmatic filtering/tests without cluttering the UI.
         self.search_query = tk.StringVar(master=self)
 
         self.model_menu = ctk.CTkOptionMenu(
             model_card, values=['请选择模型'], command=self._select_model, height=36,
-            fg_color="#F2F5FA", button_color="#E6ECF5", button_hover_color="#D5DDEB",
+            fg_color=SURFACE, button_color="#E6ECF5", button_hover_color="#D5DDEB",
             text_color=TEXT, dropdown_fg_color=WHITE, dropdown_text_color=TEXT)
         self.model_menu.pack(fill='x', padx=18, pady=(0, 10))
         self.controls.append(self.model_menu)
 
         buttons = ctk.CTkFrame(model_card, fg_color='transparent')
         buttons.pack(fill='x', padx=18, pady=(0, 8))
-        primary = ctk.CTkButton(buttons, text='检测并应用', height=34, width=120, corner_radius=8,
-                                fg_color=ACCENT, hover_color="#1D4ED8", command=self.use_selected)
+        primary = primary_button(buttons, text='检测并应用', height=34, width=120, corner_radius=8,
+                                 command=self.use_selected)
         primary.pack(side='left', padx=(0, 8))
         self.controls.append(primary)
-        dl_btn = ctk.CTkButton(buttons, text='下载此模型', height=34, width=110, corner_radius=8,
-                               fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-                               command=self.download)
+        dl_btn = secondary_button(buttons, text='下载此模型', height=34, width=110, corner_radius=8,
+                                  command=self.download)
         dl_btn.pack(side='left', padx=(0, 8))
         self.controls.append(dl_btn)
-        self.cancel_btn = ctk.CTkButton(buttons, text='取消当前操作', height=34, width=108, corner_radius=8,
-                                        fg_color="#FEE2E2", hover_color="#FECACA", text_color="#B91C1C",
+        self.cancel_btn = danger_button(buttons, text='取消当前操作', height=34, width=108, corner_radius=8,
                                         command=self.cancel)
 
-        self.evidence = ctk.CTkLabel(model_card, text='', text_color=MUTED, font=ctk.CTkFont(size=12),
+        self.evidence = ctk.CTkLabel(model_card, text='', text_color=MUTED, font=ctk.CTkFont(size=FS_CAPTION),
                                      wraplength=760, justify='left', anchor='w')
         self.evidence.pack(fill='x', padx=18, pady=(0, 12))
+        bind_dynamic_wrap(self.evidence, model_card, pad=36)
 
         # --- Card 2: 服务与推理参数（唯一高级设置入口） + 试跑 ---
-        params_card = self._card(self)
+        params_card = card(self)
         self.advanced_open = False
         self.advanced_button = ctk.CTkButton(
             params_card, text='服务与推理参数 / 模型试跑  ▸', height=36, anchor='w',
@@ -255,31 +255,41 @@ class SetupPanel(ctk.CTkFrame):
         ctk.CTkLabel(self.advanced, text='单条规则默认分值为 0、50、100。更换模型或岗位预期后，请重新验证通过分数。',
                      text_color=MUTED, font=ctk.CTkFont(size=12), anchor='w', justify='left').pack(fill='x', pady=(4, 8))
 
+        service_buttons = ctk.CTkFrame(self.advanced, fg_color='transparent')
+        service_buttons.pack(fill='x', pady=(0, 8))
+        ctk.CTkLabel(service_buttons, text='服务', width=58, anchor='w',
+                     text_color=MUTED, font=ctk.CTkFont(size=FS_CAPTION)).pack(side='left', padx=(0, 6))
+        for label, action in (('刷新已有模型', self.refresh_models), ('启动本机服务', self.start_local),
+                              ('检测详情', self.inspect), ('安装说明', self.install_help)):
+            button = secondary_button(service_buttons, text=label, height=30, corner_radius=8, command=action)
+            button.pack(side='left', padx=(0, 6))
+            self.controls.append(button)
+
         ctk.CTkLabel(self.advanced, text='模型试跑（粘贴完整岗位详情或导入文件；远程测试会发送到所填服务）',
-                     text_color=TEXT, font=ctk.CTkFont(size=13, weight='bold'), anchor='w').pack(fill='x', pady=(4, 4))
+                     text_color=TEXT, font=ctk.CTkFont(size=FS_BODY, weight='bold'), anchor='w').pack(fill='x', pady=(4, 4))
         self.jd = ctk.CTkTextbox(self.advanced, height=100, border_width=1, border_color=BORDER,
                                  fg_color=WHITE, text_color=TEXT, wrap='word')
         self.jd.pack(fill='x', pady=(0, 6))
+        bind_textbox_scroll(self.jd)
         self.controls.append(self.jd)
 
         trial_buttons = ctk.CTkFrame(self.advanced, fg_color='transparent')
         trial_buttons.pack(fill='x', pady=(0, 6))
-        for label, action in (('刷新已有模型', self.refresh_models), ('启动本机服务', self.start_local),
-                              ('检测详情', self.inspect), ('安装说明', self.install_help),
-                              ('导入岗位详情', self.import_jd), ('测试模型', self.trial)):
-            button = ctk.CTkButton(trial_buttons, text=label, height=30, corner_radius=8,
-                                   fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
-                                   command=action)
+        ctk.CTkLabel(trial_buttons, text='模型试跑', width=58, anchor='w',
+                     text_color=MUTED, font=ctk.CTkFont(size=FS_CAPTION)).pack(side='left', padx=(0, 6))
+        for label, action in (('导入岗位详情', self.import_jd), ('测试模型', self.trial)):
+            button = secondary_button(trial_buttons, text=label, height=30, corner_radius=8, command=action)
             button.pack(side='left', padx=(0, 6))
             self.controls.append(button)
 
         # --- Card 3: 检测与运行输出 ---
-        out_card = self._card(self)
-        ctk.CTkLabel(out_card, text="检测与操作日志", font=ctk.CTkFont(size=14, weight="bold"),
+        out_card = card(self)
+        ctk.CTkLabel(out_card, text="检测与操作日志", font=ctk.CTkFont(size=FS_INPUT, weight="bold"),
                      text_color=TEXT).pack(anchor="w", padx=18, pady=(12, 6))
-        self.output = ctk.CTkTextbox(out_card, height=130, font=ctk.CTkFont(size=13),
-                                     text_color=TEXT, fg_color="#EDF2F8", corner_radius=9, wrap='word')
+        self.output = ctk.CTkTextbox(out_card, height=130, font=ctk.CTkFont(size=FS_BODY),
+                                     text_color=TEXT, fg_color=LOG_BG, corner_radius=9, wrap='word')
         self.output.pack(fill='x', padx=18, pady=(0, 14))
+        bind_textbox_scroll(self.output)
 
         self.search_query.trace_add('write', lambda *_: self.render_models())
         self._service_address = self.fields['base_url'].get().strip()
@@ -299,11 +309,6 @@ class SetupPanel(ctk.CTkFrame):
     def _notify_change(self, *_):
         if not self._suspend_traces and self.on_change is not None:
             self.on_change()
-
-    def _card(self, parent):
-        frame = ctk.CTkFrame(parent, fg_color=WHITE, corner_radius=14, border_width=1, border_color=BORDER)
-        frame.pack(fill="x", pady=(0, 12))
-        return frame
 
     def sync_config(self, config):
         """Sync non-destructive config changes (e.g. expectations/threshold) from main Desktop."""
@@ -583,7 +588,7 @@ class SetupPanel(ctk.CTkFrame):
                 cfg['setup']['last_trial_context'] = self.trial_context
             self.on_apply(cfg, self.report_key)
             if self.winfo_exists():
-                self.show('模型检测通过并已保存，可切换到“投递任务”开始 AI 海投。\n\n' + report_text(self.report))
+                self.show('模型检测通过并已保存，可切换到“投递任务”开始 AI 投递。\n\n' + report_text(self.report))
         except (OSError, ValueError) as exc:
             self.show(str(exc))
 
@@ -641,7 +646,7 @@ class SetupPanel(ctk.CTkFrame):
                 elif kind in ('models', 'start'):
                     self.installed_models = value
                     self.render_models()
-                    self.show('已读取模型列表，请选择后点击“检测并应用模型”。缺少模型时可主动下载；不会自动切换模型。')
+                    self.show('已读取模型列表，请选择后点击“检测并应用”。缺少模型时可主动下载；不会自动切换模型。')
                 elif kind == 'trial':
                     self.show(trial_text(value))
                     self.trial_context = value.get('trial_context')
