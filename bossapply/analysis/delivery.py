@@ -4,7 +4,7 @@ import time
 
 from .desktop import AnalysisRunner, RecordedWorkflow, check_stop, digest
 from .contracts import saved_job
-from ..engine.job_detail import parse_detail
+from ..engine.job_detail import parse_detail, title_matches
 from ..engine.uixml import query
 from ..engine.workflow import CHAT_INPUT, MEDIA_IDS
 
@@ -55,6 +55,7 @@ class AiDeliveryRunner(AnalysisRunner):
             self.workflow.complete_delivery(card, result)
             self.records.write('delivery_confirmation', {'card': card['key'], 'confirmed': result,
                                                          'direct_apply': True})
+            self._log_delivery_outcome(card, result)
         else:
             self.workflow.record_card(card, False)
             pending['delivery_finished'] = True
@@ -117,7 +118,7 @@ class AiDeliveryRunner(AnalysisRunner):
                     # ID to the same activity. Establish a new full binding;
                     # never carry the old control/window evidence forward.
                     snapshot = parse_detail(root)
-                    if (snapshot.identity_ambiguous or (snapshot.title, snapshot.company) != tuple(pending['card']['key'])
+                    if (snapshot.identity_ambiguous or not title_matches(snapshot.title, pending['card']['key'][0])
                             or not self.workflow.detail_buttons(root) or query(root, id=CHAT_INPUT) is not None):
                         raise PageChanged('恢复后的窗口身份无法独立确认，未发送')
                     rebound = self.collector.collect(pending['card'], open_detail=False, return_to_list=False)
@@ -148,9 +149,29 @@ class AiDeliveryRunner(AnalysisRunner):
         read = self.collector.collect(card, return_to_list=False)
         self.state['pending']['read'] = read
         check_stop(self.stopped)
-        if read.status != 'complete' and read.snapshots:
-            self.collector._return_to_list(tuple(card['key']), read)
+        if read.status != 'complete':
+            if read.snapshots:
+                self.collector._return_to_list(tuple(card['key']), read)
+                check_stop(self.stopped)
+            if read.return_status != 'complete':
+                try:
+                    self.workflow.recover_to_list(card)
+                except InterruptedError:
+                    raise
+                except (OSError, RuntimeError):
+                    pass
+                else:
+                    read.return_status = 'complete'
         return read
+
+    def _log_delivery_outcome(self, card, result):
+        limit = int(self.config['run'].get('limit', 0))
+        if result is True:
+            self.log(f"  → 投递成功（{self.checkpoint.success}/{limit}）")
+        elif result is False:
+            self.log("  → 跳过投递（该职位不可立即沟通或已沟通过）")
+        else:
+            self.log("  → 招呼结果待确认（超时未确认进入聊天页）")
 
     @contextmanager
     def _dispatch_guard(self):
@@ -189,13 +210,21 @@ class AiDeliveryRunner(AnalysisRunner):
             pending['delivery_finished'] = True
             self.workflow.complete_delivery(card, result)
             self.records.write('delivery_confirmation', {'card': card['key'], 'confirmed': result})
+            self._log_delivery_outcome(card, result)
         else:
             read = pending.get('read')
             if read is not None and read.return_status == 'not_requested':
-                self.collector._return_to_list(tuple(card['key']), read)
-                check_stop(self.stopped)
+                if read.snapshots:
+                    self.collector._return_to_list(tuple(card['key']), read)
+                    check_stop(self.stopped)
                 if read.return_status != 'complete':
-                    raise PageChanged('未确认安全返回列表，未发送')
+                    try:
+                        self.workflow.recover_to_list(card)
+                    except InterruptedError:
+                        raise
+                    except (OSError, RuntimeError) as exc:
+                        raise PageChanged(f'未确认安全返回列表，未发送：{exc}') from exc
+                    read.return_status = 'complete'
             self.workflow.record_card(card, False)
             pending['delivery_finished'] = True
         with self.gate:

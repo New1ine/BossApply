@@ -56,6 +56,33 @@ def score_project_config(config, job, analysis, *, binding=None):
                      filters=config.get('filters', {}), binding=binding)
 
 
+def evaluate_model_score(score_result, pass_threshold):
+    """Evaluate direct model score (0..100) against configured pass_threshold."""
+    if not isinstance(score_result, dict) or 'score' not in score_result:
+        raise InputError('打分结果缺少 score 字段')
+    score = float(score_result['score'])
+    threshold = float(pass_threshold)
+    threshold_met = score >= threshold
+    decision = 'pass' if threshold_met else 'skip'
+    label = '通过' if threshold_met else '跳过'
+    reason = str(score_result.get('reason') or '').strip()
+    return {
+        'schema_version': '2.0',
+        'score_kind': 'direct_model_score',
+        'scoring_version': 'direct-v1',
+        'decision': decision,
+        'decision_label': label,
+        'score': round(score, 1),
+        'max_score': 100,
+        'pass_threshold': threshold,
+        'threshold_met': threshold_met,
+        'reason': reason,
+        'reasons': [reason] if reason else [],
+        'vetoes': [],
+        'pending_rules': [],
+    }
+
+
 def score_job(settings, job, analysis, *, filters=None, binding=None):
     """Return pass/skip/review, never a delivery command or probability.
 

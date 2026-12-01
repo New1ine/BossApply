@@ -19,7 +19,8 @@ from ..analysis.desktop import AnalysisRuntime, StopAwareAnalyzer, check_stop, d
 from ..analysis.evaluation import model_metadata
 from ..analysis.ollama import OllamaAnalyzer, OllamaConfig, ResponseError
 from ..analysis.settings import normalize_analysis, resolved_rules
-from ..analysis.scoring import score_job
+from ..analysis.scoring import evaluate_model_score, score_job
+from ..analysis.prompts import load_ai_prompts
 
 
 def service_scope(base_url, declared='auto'):
@@ -73,9 +74,12 @@ def threshold_context(config, metadata=None):
     settings = resolved.to_dict()
     settings.pop('enabled', None)
     settings.pop('auto_apply', None)
+    prompts = load_ai_prompts()
     return digest({'model': config['analysis']['model'], 'service': config['analysis']['base_url'],
-                   'metadata': metadata, 'rules': settings, 'prompt': ollama.SYSTEM_PROMPT,
-                   'prompt_version': ollama.PROMPT_VERSION, 'schema': ANALYSIS_SCHEMA,
+                   'metadata': metadata, 'rules': settings,
+                   'prompt': prompts['jd_score']['system_prompt'],
+                   'prompt_version': prompts['jd_score']['version'],
+                   'schema': prompts['jd_score']['output_schema'],
                    'parameters': {key: config['analysis'][key] for key in ('num_ctx', 'num_predict', 'think')}})
 
 
@@ -291,11 +295,14 @@ class ModelPull:
 
 
 def trial_job(config, job_data, records, stopped, *, runtime=None, hardware_detector=detect_hardware):
-    """No phone import or callback. Uses the same strict analyzer and scoring."""
+    """No phone import or callback. Uses the same direct JD scoring as AI delivery."""
     settings, options = validate_desktop(config)
     runtime = runtime or AnalysisRuntime()
-    request = AnalysisRequest.from_data(settings.analysis_rules(), saved_job(job_data))
-    analyzer = StopAwareAnalyzer(options, stopped, trace=lambda event: records.write(
+    job = saved_job(job_data)
+    if not isinstance(job, dict) or not str(job.get('jd') or '').strip():
+        raise ValueError('试跑岗位 JD 不能为空')
+    prompts = load_ai_prompts()
+    analyzer = StopAwareAnalyzer(options, stopped, prompts=prompts, trace=lambda event: records.write(
         'trial_http', {**event, 'discarded_after_stop': stopped.is_set()}))
     scope = service_scope(options.base_url, config.get('setup', {}).get('service_location', 'auto'))
     samples, sampling_done = [], threading.Event()
@@ -320,18 +327,20 @@ def trial_job(config, job_data, records, stopped, *, runtime=None, hardware_dete
                 break
     started = time.monotonic()
     sampler = threading.Thread(target=sample, daemon=True, name='BossApply-trial-telemetry')
+    expectations = settings.expectations
+    rules = settings.analysis_rules() if settings.rules else None
     report = {'status': 'failed', 'service_scope': scope, 'metadata': metadata,
-              'parameters': asdict(options), 'job': request.job, 'rules': request.rules,
+              'parameters': asdict(options), 'job': job, 'expectations': expectations,
               'quality_validated': False, 'threshold_validated': False}
-    records.write('trial_input', {'request': report, 'prompt': ollama.SYSTEM_PROMPT,
-                                 'prompt_version': ollama.PROMPT_VERSION})
+    records.write('trial_input', {'request': report, 'prompt_version': prompts['jd_score']['version']})
     sampler.start()
     try:
-        analysis = runtime.call(lambda: analyzer.analyze(request), stopped)
+        score_result = runtime.call(lambda: analyzer.score_jd(expectations, job, rules=rules), stopped)
         after = runtime.call(lambda: model_metadata(analyzer), stopped)
         if metadata != after:
             raise RuntimeError('试跑期间模型标识变化，请重新验证阈值')
-        report.update(status='complete', scoring=score_job(settings, request.job, analysis), analysis=analysis,
+        scoring = evaluate_model_score(score_result, settings.scoring.pass_threshold)
+        report.update(status='complete', scoring=scoring, analysis=score_result,
                       trial_context=threshold_context(config, metadata))
     except InterruptedError:
         report.update(status='cancelled', error='客户端停止，服务端推理是否停止未知')

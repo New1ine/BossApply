@@ -3,6 +3,13 @@ import re
 
 
 _BOUNDS = re.compile(r"\[([0-9]{1,10}),([0-9]{1,10})\]\[([0-9]{1,10}),([0-9]{1,10})\]")
+_TITLE_BADGE_TOKENS = re.compile(r"(?:\s+(?:&@|@%|&%|@#|\$@|%@|#@))+(?=\s|$)")
+
+
+def clean_job_title(text):
+    """Strip BOSS Zhipin inline icon placeholders (e.g. ' &@', ' @%') from job titles."""
+    cleaned = _TITLE_BADGE_TOKENS.sub("", str(text or ""))
+    return " ".join(cleaned.split()).strip()
 
 
 def rect(node):
@@ -133,7 +140,7 @@ def list_cards(root):
         bounds = rect(parent)
         if bounds is None:
             continue
-        title = node.get("text", "").replace(" &@ ", "").strip()
+        title = clean_job_title(node.get("text", ""))
         if not title:
             continue
         company = next((n.get("text", "").strip() for n in parent.iter("node")

@@ -103,6 +103,12 @@ def uninstall_probe(adb):
 
 
 class ComponentReader:
+    # OEM background freezers (e.g. ColorOS Hans) suspend headless instrumentation
+    # processes after ~48-51s regardless of adj=0 or deviceidle whitelist.
+    # Proactively recycling sessions at safe boundaries prevents mid-gesture freezes.
+    SESSION_REFRESH_AGE = 28.0
+    SESSION_MAX_AGE = 42.0
+
     def __init__(self, adb):
         self.adb = adb
         self._stopped = threading.Event()
@@ -111,6 +117,7 @@ class ComponentReader:
         self._connection = None
         self._runner = None
         self._request_lock = threading.Lock()
+        self._session_started = None
         self.supports_detail_expansion = False
 
     def __enter__(self):
@@ -121,27 +128,52 @@ class ComponentReader:
             raise RuntimeError('手机上的组件版本过旧，请从电脑端重新点击「安装组件」更新')
         self.supports_detail_expansion = version >= DETAIL_EXPANSION_VERSION
         self._transport = {'path': self.adb.path, 'serial': self.adb.serial, 'port': self.adb.port}
-        self._socket_name = f'bossapply-ui-{secrets.token_hex(16)}'
-        self._token = secrets.token_hex(16)
         try:
-            # Use an uncancelled transport to retrieve the allocated port before cleanup.
-            transport = AdbClient(self._transport)
-            self.adb.check_stop()
-            port = transport.run('-s', self.adb.serial, 'forward', 'tcp:0',
-                                 f'localabstract:{self._socket_name}', timeout=5).strip()
-            if not port.isdigit() or not 0 < int(port) <= 65535:
-                raise RuntimeError('ADB 未返回有效的手机组件连接端口')
-            self._forwarded_port = int(port)
-            self.adb.check_stop()
-            runner = threading.Thread(target=self._run_component, daemon=True)
-            runner.start()
-            self._runner = runner
-            self._connection = self._connect_to_component()
+            self._open_session()
             self.adb.ui_reader = self
             return self
         except BaseException:
             self._close()
             raise
+
+    def _open_session(self):
+        self._stopped = threading.Event()
+        self._finished = threading.Event()
+        self._socket_name = f'bossapply-ui-{secrets.token_hex(16)}'
+        self._token = secrets.token_hex(16)
+        # Use an uncancelled transport to retrieve the allocated port before cleanup.
+        transport = AdbClient(self._transport)
+        self.adb.check_stop()
+        port = transport.run('-s', self.adb.serial, 'forward', 'tcp:0',
+                             f'localabstract:{self._socket_name}', timeout=5).strip()
+        if not port.isdigit() or not 0 < int(port) <= 65535:
+            raise RuntimeError('ADB 未返回有效的手机组件连接端口')
+        self._forwarded_port = int(port)
+        self.adb.check_stop()
+        runner = threading.Thread(target=self._run_component, daemon=True)
+        runner.start()
+        self._runner = runner
+        self._connection = self._connect_to_component()
+        self._session_started = time.monotonic()
+
+    def _reconnect(self):
+        """Cleanly tear down a stalled/dropped component session and open a fresh one."""
+        self.adb.check_stop()
+        self._close()
+        self._open_session()
+        self.adb.ui_reader = self
+
+    def refresh_if_aging(self, max_age=None):
+        """Proactively recycle a live session before OEM freezers suspend it."""
+        if not hasattr(self, '_transport'):
+            return False
+        limit = self.SESSION_REFRESH_AGE if max_age is None else float(max_age)
+        if self._connection is None or (
+            self._session_started is not None and time.monotonic() - self._session_started >= limit
+        ):
+            self._reconnect()
+            return True
+        return False
 
     def _run_component(self):
         try:
@@ -215,13 +247,33 @@ class ComponentReader:
 
     def read(self, timeout, *, wait_for_scroll=False):
         try:
+            if self._connection is None and hasattr(self, '_transport'):
+                self._reconnect()
             status, payload = self._exchange(b'S' if wait_for_scroll else b'D', timeout,
                                              self.adb.MAX_UI_DUMP_BYTES)
         except InterruptedError:
             raise
         except TimeoutError as exc:
+            if hasattr(self, '_transport'):
+                try:
+                    self._reconnect()
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                else:
+                    raise TransientUiDumpError('手机组件读取超时，已自动重连') from exc
             raise UiDumpError('手机组件读取超时，请检查手机连接和当前页面后继续') from exc
         except OSError as exc:
+            if hasattr(self, '_transport'):
+                try:
+                    self._reconnect()
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                else:
+                    raise TransientUiDumpError('手机组件连接中断，已自动重连') from exc
             raise UiDumpError('手机组件连接已中断，请检查手机连接或改用 ADB 命令后继续') from exc
         if status == 1:
             if payload in (b'moving', b'changed'):
@@ -244,6 +296,12 @@ class ComponentReader:
             raise ValueError('滑动坐标无效')
         request = b'G' + struct.pack('!5i', *values)
         try:
+            if hasattr(self, '_transport'):
+                if self._connection is None or (
+                    self._session_started is not None
+                    and time.monotonic() - self._session_started + duration / 1000 >= self.SESSION_MAX_AGE
+                ):
+                    self._reconnect()
             status, payload = self._exchange(request, timeout or duration / 1000 + 5, 4096)
             if status != 0:
                 reason = payload.decode('utf-8', errors='replace')
@@ -270,6 +328,8 @@ class ComponentReader:
         packet = (b'E' + struct.pack('!I', len(title_bytes)) + title_bytes
                   + struct.pack('!I', len(body_bytes)) + body_bytes)
         try:
+            if self._connection is None and hasattr(self, '_transport'):
+                self._reconnect()
             status, payload = self._exchange(packet, timeout, 4096)
             if status != 0:
                 raise RuntimeError('正文展开目标未确认：' + payload.decode('utf-8', errors='replace'))

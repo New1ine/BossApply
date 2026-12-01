@@ -20,6 +20,8 @@ MAX_RECOVERY_BACKS = 6
 MAX_ALBUM_SCROLLS = 12
 COMPONENT_POLL_INTERVAL = 0.04
 COMPONENT_SAME_PAGE_GUARD = 0.12
+COMPONENT_STABLE_WINDOW = 0.14
+COMPONENT_STEP_TIMEOUT = 6.0
 COMPONENT_UNCHANGED_WINDOW = 0.24
 COMPONENT_TRANSITION_LABELS = {"moving": "界面移动中", "changed": "读取期间界面变化"}
 TIMING_STEPS = {
@@ -131,19 +133,27 @@ def _confirmation_label_matches(button):
 class _StableTarget:
     """Require a matching target in successive current component snapshots."""
 
-    def __init__(self):
+    def __init__(self, *, min_stable_s=0.0):
         self.signature = None
+        self.stable_since = None
+        self.min_stable_s = min_stable_s
 
     def matches(self, node, root):
         if node is None or node.get("enabled") == "false" or rect(node) is None:
             self.signature = None
+            self.stable_since = None
             return False
         labels = tuple((child.get("text", ""), child.get("content-desc", ""))
                        for child in node.iter("node") if child.get("text") or child.get("content-desc"))
         signature = (root.get("window-id"), node.get("resource-id"), node.get("enabled"), rect(node), labels)
-        stable = signature == self.signature
-        self.signature = signature
-        return stable
+        now = time.monotonic()
+        if signature != self.signature:
+            self.signature = signature
+            self.stable_since = now
+            return False
+        if self.min_stable_s > 0 and now - self.stable_since < self.min_stable_s:
+            return False
+        return True
 
 
 class Workflow:
@@ -156,7 +166,8 @@ class Workflow:
         self.checkpoint = DeliveryCheckpoint() if checkpoint is None else checkpoint
         self.resuming = resuming
         self._component_mode = self.cfg.get("device", {}).get("ui_reader") == "component"
-        self.timeout = float(self.cfg["run"].get("timeout", 18))
+        raw_timeout = float(self.cfg["run"].get("timeout", 18))
+        self.timeout = min(raw_timeout, COMPONENT_STEP_TIMEOUT) if self._component_mode else raw_timeout
         self.timing = {**TIMING_DEFAULTS, **self.cfg.get("timing", {})}
         self.ui_dump_retry_delays = tuple(self.timing["ui_dump_retry_delay"] * multiplier
                                           for multiplier in (1, 2, 4))
@@ -172,6 +183,45 @@ class Workflow:
         self._job_touch_slop = None
         self._job_list_end = False
         self._job_advance_scale = self.checkpoint.scroll_scale
+        self._last_root = None
+        self._last_dump_error = None
+
+    def _describe_screen(self, root):
+        if root is None:
+            if self._last_dump_error:
+                return f"未能获取手机界面（最近错误：{self._last_dump_error}）"
+            return "未能获取手机界面（ADB 或手机组件无响应）"
+        cards = self.job_list_cards(root)
+        if cards is not None:
+            state = job_list_state(root)
+            extra = []
+            if state.loading:
+                extra.append("正在加载")
+            if state.retry:
+                extra.append("加载失败/需重试")
+            extra.append(f"可见 {len(cards)} 张卡片")
+            return f"职位列表（{'，'.join(extra)}）"
+        if query(root, id=CHAT_INPUT) is not None:
+            return "聊天页"
+        buttons = self.detail_buttons(root)
+        if buttons:
+            btn_texts = [t for node in buttons if (t := (node.get("text") or "").strip())]
+            suffix = f"（按钮：{'/'.join(dict.fromkeys(btn_texts))}）" if btn_texts else ""
+            return f"职位详情页{suffix}"
+        if any(query(root, id=item) is not None for item in MEDIA_IDS):
+            return "图片/相册选择页"
+        texts = []
+        for node in root.iter("node"):
+            text = (node.get("text") or "").strip()
+            if text and text not in texts:
+                texts.append(text[:30])
+                if len(texts) >= 5:
+                    break
+        snippet = f"（可见文本：{' / '.join(texts)}）" if texts else ""
+        return f"其他或弹窗页面{snippet}"
+
+    def _timeout_context(self):
+        return f"｜当前页面：{self._describe_screen(self._last_root)}"
 
     def _reduce_job_advance(self):
         self._job_advance_scale = max(.35, self._job_advance_scale * .6)
@@ -207,11 +257,11 @@ class Workflow:
         if self._adb_times:
             self.log("ADB 操作与轮询耗时（已计入各阶段）")
             for operation, timing in self._adb_times.items():
-                self.log(f"  {ADB_TIMING_LABELS[operation]}　{timing.describe()}")
+                self.log(f"  {ADB_TIMING_LABELS.get(operation, operation)}　{timing.describe()}")
         if self._ui_times:
             self.log("各步骤读取控件耗时（含失败与重试）")
             for step, timing in self._ui_times.items():
-                self.log(f"  {TIMING_STEPS[step]}　{timing.describe()}")
+                self.log(f"  {TIMING_STEPS.get(step, step)}　{timing.describe()}")
         if self._component_transitions:
             self.log("手机组件等待界面稳定的次数（已计入读取与重试耗时）")
             for reason, count in self._component_transitions.items():
@@ -281,6 +331,8 @@ class Workflow:
         read_options = {'wait_for_scroll': True} if self._component_mode and step in ('job_scroll', 'album_list', 'detail_scroll') else {}
         started = time.monotonic()
         next_report = started + IMAGE_WAIT_LOG_INTERVAL
+        self._last_root = None
+        self._last_dump_error = None
         if image_wait is not None:
             self.log(f"图片发送：等待{image_wait}…")
         while (now := time.monotonic()) < deadline:
@@ -292,9 +344,11 @@ class Workflow:
             if self._component_mode and remaining < read_budget:
                 break
             try:
+                per_read_limit = min(4.0, self.timing["ui_dump_timeout"]) if self._component_mode else self.timing["ui_dump_timeout"]
                 root = self._adb_call("dump_ui", ui_step=step,
-                                      timeout=min(self.timing["ui_dump_timeout"], remaining), **read_options)
+                                      timeout=min(per_read_limit, remaining), **read_options)
             except TransientUiDumpError as exc:
+                self._last_dump_error = str(exc)
                 remaining = deadline - time.monotonic()
                 if self._component_mode:
                     if remaining <= 0:
@@ -312,9 +366,11 @@ class Workflow:
                 self._adb_call("wait", delay)
                 retries += 1
                 continue
-            except AdbTimeoutError:
+            except AdbTimeoutError as exc:
+                self._last_dump_error = str(exc) or "ADB 读取界面超时"
                 root = None
             except UiDumpError as exc:
+                self._last_dump_error = str(exc)
                 # The reader wraps its socket deadline in UiDumpError. A read
                 # that consumed this page's remaining budget is a page timeout,
                 # not evidence that the phone disconnected.
@@ -325,6 +381,7 @@ class Workflow:
             else:
                 retries = 0
                 reported_retry = False
+                self._last_dump_error = None
                 if self._component_mode:
                     read_budget = max(read_budget, time.monotonic() - now)
 
@@ -337,6 +394,7 @@ class Workflow:
                         for attr in ("window-id", "scroll-sequence", "touch-slop"):
                             if (value := root.get(attr)) is not None:
                                 windows[0].set(attr, value)
+                    self._last_root = windows[0]
                     if not dismiss_reminders or not self._dismiss_contact_quota_reminder(windows[0]):
                         yield windows[0]
 
@@ -347,18 +405,22 @@ class Workflow:
                 if delay:
                     self._adb_call("wait", min(delay, remaining))
 
+    def _new_stable_target(self):
+        min_stable = COMPONENT_STABLE_WINDOW if getattr(self.adb, "ui_reader", None) is not None else 0.0
+        return _StableTarget(min_stable_s=min_stable)
+
     def wait_node(self, label, *, id=None, text=None, contains=None, with_root=False,
                   require_enabled=False, report_image_wait=False, step=None):
         image_wait = label if report_image_wait else None
         deadline = time.monotonic() + self.timeout
-        stable = _StableTarget() if self._component_mode and require_enabled else None
+        stable = self._new_stable_target() if self._component_mode and require_enabled else None
         for root in self.ui_samples(deadline, image_wait=image_wait, step=step):
             node = query(root, id=id, text=text, contains=contains)
             if stable is not None and not stable.matches(node, root):
                 continue
             if node is not None and (not require_enabled or node.get("enabled") != "false"):
                 return (node, root) if with_root else node
-        raise UiTimeoutError("等待超时：" + label)
+        raise UiTimeoutError("等待超时：" + label + self._timeout_context())
 
     def click(self, label, *, id=None, text=None, contains=None, wait_step=None, transition=True):
         started = time.monotonic()
@@ -450,9 +512,9 @@ class Workflow:
         if previous_view is not None:
             self._reduce_job_advance()
             if anchor_missing:
-                raise UiTimeoutError("加载等待后仍未能确认待检查的职位卡，已停止继续滑动以避免漏读")
-            raise UiTimeoutError("职位列表仍在加载或滚动暂无明显进展，已停止继续滑动，请检查手机后继续")
-        raise UiTimeoutError("未确认职位列表，请在手机上打开已筛选的职位列表")
+                raise UiTimeoutError("加载等待后仍未能确认待检查的职位卡，已停止继续滑动以避免漏读" + self._timeout_context())
+            raise UiTimeoutError("职位列表仍在加载或滚动暂无明显进展，已停止继续滑动，请检查手机后继续" + self._timeout_context())
+        raise UiTimeoutError("未确认职位列表，请在手机上打开已筛选的职位列表" + self._timeout_context())
 
     def next_card(self, cards=None):
         """Consume readable cards, then move the next unread card into the reading area."""
@@ -487,6 +549,7 @@ class Workflow:
             plan = plan_job_swipe(cards, self.checkpoint.processed, viewport,
                                   component=self._component_mode, anchor=pending,
                                   touch_slop=self._job_touch_slop, advance_scale=self._job_advance_scale)
+            self._refresh_component_if_aging()
             self.log(f"匀速拖动 {abs(plan.start - plan.end)} 像素，计划用时 {plan.duration / 1000:.2f} 秒；等待加载和可读状态")
             self._adb_call("swipe", plan.x, plan.start, plan.x, plan.end, duration=plan.duration)
             pending, pending_unread = plan.anchor, plan.unread_anchor
@@ -496,7 +559,14 @@ class Workflow:
             cards = None
         raise UiTimeoutError("待检查职位尚未进入完整可读区域，已暂停继续滑动，请检查手机列表后继续")
 
+    def _refresh_component_if_aging(self):
+        reader = getattr(self.adb, "ui_reader", None)
+        refresh = getattr(reader, "refresh_if_aging", None)
+        if callable(refresh):
+            refresh()
+
     def open_job(self, card, *, deadline=None, dismiss_reminders=True):
+        self._refresh_component_if_aging()
         if self._component_mode:
             previous = None
             for root in self.ui_samples(deadline if deadline is not None else time.monotonic() + self.timeout,
@@ -509,7 +579,7 @@ class Workflow:
                     break
                 previous = signature
             else:
-                raise UiTimeoutError("职位卡位置尚未稳定，无法打开详情")
+                raise UiTimeoutError("职位卡位置尚未稳定，无法打开详情" + self._timeout_context())
         x1, y1, x2, y2 = card["bounds"]
         self.log("进入职位：" + card["title"] + " | " + card["company"])
         self._adb_call("tap", (x1 + x2) // 2, (y1 + y2) // 2, transition=True)
@@ -517,7 +587,7 @@ class Workflow:
     def greeting_button(self, *, verify=None):
         """仅识别职位详情页中可用的沟通按钮。"""
         self._verified_detail_skip = False
-        stable = _StableTarget() if self._component_mode else None
+        stable = self._new_stable_target() if self._component_mode else None
         for root in self.ui_samples(time.monotonic() + self.timeout, step="job_detail",
                                     dismiss_reminders=verify is None):
             if verify is not None:
@@ -575,7 +645,23 @@ class Workflow:
         with self._measure(self._phase_times, "打开图片菜单"):
             self.click("图片", id="mTextView", text="图片", wait_step="attachment_menu")
         with self._measure(self._phase_times, "打开相册图片列表"):
-            self.click("相册图片", id="mGalleryTextView", wait_step="image_menu")
+            started = time.monotonic()
+            deadline = started + self.timeout
+            stable = self._new_stable_target() if self._component_mode else None
+            target = None
+            for root in self.ui_samples(deadline, image_wait="「相册图片」控件", step="image_menu"):
+                node = query(root, id="mGalleryTextView")
+                if node is None:
+                    node = query(root, text="相册图片")
+                if stable is not None and not stable.matches(node, root):
+                    continue
+                if node is not None and node.get("enabled") != "false":
+                    target = node
+                    break
+            if target is None:
+                raise UiTimeoutError("等待超时：「相册图片」控件" + self._timeout_context())
+            self._adb_call("tap", *middle(target), transition=True)
+            self.log(f"点击：相册图片（耗时 {time.monotonic() - started:.1f} 秒）")
         with self._measure(self._phase_times, "打开所有媒体列表"):
             self.click("所有媒体", id="tv_title", text="所有媒体", wait_step="media_menu")
 
@@ -605,7 +691,7 @@ class Workflow:
         unchanged = 0
         scrolls = 0
         wait_for_scroll = 0
-        stable = _StableTarget() if self._component_mode else None
+        stable = self._new_stable_target() if self._component_mode else None
         started = time.monotonic()
         for root in self.ui_samples(started + self.timeout, step="album_list",
                                     image_wait=f"相册「{album_name}」"):
@@ -749,7 +835,7 @@ class Workflow:
             self.log(f"点击：顶部确定（耗时 {time.monotonic() - started:.1f} 秒）")
         with self._measure(self._phase_times, "等待预览并确认发送"):
             started = time.monotonic()
-            stable = _StableTarget() if self._component_mode else None
+            stable = self._new_stable_target() if self._component_mode else None
             for root in self.ui_samples(started + self.timeout, step="image_preview",
                                         image_wait="预览页确认按钮或聊天页"):
                 if self.chat_without_picker(root):
@@ -765,11 +851,11 @@ class Workflow:
                     self.log(f"已点击预览页确认发送（耗时 {time.monotonic() - started:.1f} 秒）")
                     break
             else:
-                raise UiTimeoutError("等待超时：未出现可用的预览页确认按钮，也未回到聊天页")
+                raise UiTimeoutError("等待超时：未出现可用的预览页确认按钮，也未回到聊天页" + self._timeout_context())
 
         with self._measure(self._phase_times, "发送后等待聊天页"):
             started = time.monotonic()
-            stable = _StableTarget() if self._component_mode else None
+            stable = self._new_stable_target() if self._component_mode else None
             for root in self.ui_samples(started + self.timeout, step="image_sent",
                                         image_wait="发送后返回聊天页"):
                 chat = query(root, id=CHAT_INPUT) if self.chat_without_picker(root) else None
@@ -778,9 +864,10 @@ class Workflow:
                 if chat is not None:
                     self.log(f"图片发送：已回到聊天页（耗时 {time.monotonic() - started:.1f} 秒）")
                     return True
-            raise UiTimeoutError("等待超时：确认发送后未回到聊天页")
+            raise UiTimeoutError("等待超时：确认发送后未回到聊天页" + self._timeout_context())
 
     def send_image(self):
+        self._refresh_component_if_aging()
         started = time.monotonic()
         self.log("图片发送：正在打开聊天附件菜单…")
         try:
@@ -883,7 +970,7 @@ class Workflow:
             wait_same_page_until = time.monotonic() + COMPONENT_UNCHANGED_WINDOW
             check_chat_transition = in_chat
             check_detail_transition = in_details
-        raise UiTimeoutError("限时返回后仍未确认职位列表，已停止投递")
+        raise UiTimeoutError("限时返回后仍未确认职位列表，已停止投递" + self._timeout_context())
 
     def keyword_skip_reason(self, card):
         return keyword_skip_reason(self._effective_filters(), card)

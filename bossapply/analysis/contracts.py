@@ -89,6 +89,15 @@ LIST_SCREEN_SCHEMA = {
         'reason': {'type': 'string', 'minLength': 1, 'maxLength': 160},
     },
 }
+SCORE_SCHEMA = {
+    '$schema': 'https://json-schema.org/draft/2020-12/schema',
+    'type': 'object', 'additionalProperties': False,
+    'required': ['score', 'reason'],
+    'properties': {
+        'score': {'type': 'number', 'minimum': 0, 'maximum': 100},
+        'reason': {'type': 'string', 'minLength': 1, 'maxLength': 240},
+    },
+}
 
 
 def strict_json(raw):
@@ -209,12 +218,27 @@ def validate_analysis(value, request):
     return {**copy.deepcopy(value), 'results': [copy.deepcopy(rows[rule_id]) for rule_id in expected]}
 
 
-def validate_list_screen(value):
+def validate_list_screen(value, *, schema=None):
     try:
         json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
     except (ValueError, UnicodeError) as exc:
         raise OutputError('粗筛结果不是有效的 UTF-8 JSON') from exc
-    validate_schema(value, LIST_SCREEN_SCHEMA, OutputError, '列表粗筛结果')
+    validate_schema(value, schema or LIST_SCREEN_SCHEMA, OutputError, '列表粗筛结果')
     if not value['reason'].strip():
         raise OutputError('粗筛原因不能为空白')
     return {'decision': value['decision'], 'reason': value['reason'].strip()}
+
+
+def validate_score_result(value, *, schema=None):
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+    except (ValueError, UnicodeError) as exc:
+        raise OutputError('打分结果不是有效的 UTF-8 JSON') from exc
+    validate_schema(value, schema or SCORE_SCHEMA, OutputError, '打分结果')
+    score = value['score']
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise OutputError('模型返回的分数必须是 0～100 的数字')
+    reason = value['reason'].strip()
+    if not reason:
+        raise OutputError('打分理由不能为空白')
+    return {'score': round(float(score), 1), 'reason': reason}

@@ -14,12 +14,13 @@ import uuid
 from xml.etree import ElementTree
 
 from . import ollama
-from .contracts import (ANALYSIS_SCHEMA, LIST_SCREEN_SCHEMA, AnalysisError, AnalysisRequest, InputError,
-                        saved_job, validate_analysis, validate_list_screen)
+from .contracts import (ANALYSIS_SCHEMA, LIST_SCREEN_SCHEMA, SCORE_SCHEMA, AnalysisError, AnalysisRequest, InputError,
+                        saved_job, validate_analysis, validate_list_screen, validate_score_result)
 from .evaluation import model_metadata
 from .ollama import (OllamaAnalyzer, OllamaConfig, ConnectionError, RequestTimeout, ServiceError,
                      ResponseError, ModelUnavailable)
-from .scoring import score_job
+from .prompts import load_ai_prompts
+from .scoring import evaluate_model_score, score_job
 from .settings import normalize_analysis, resolved_rules
 from ..engine.job_detail import JobDetailCollector
 from ..engine.job_filters import list_skip_reason
@@ -46,10 +47,10 @@ def validate_desktop(config):
     options = normalize_analysis(config['analysis'])
     if not options['model']:
         raise ValueError('请填写目标服务中已安装的模型名称')
-    if not any(rule.category == 'main' for rule in settings.rules):
-        raise ValueError('请填写岗位预期或主要匹配规则')
+    if not settings.expectations.strip() and not settings.rules:
+        raise ValueError('请填写岗位预期或匹配规则')
+    load_ai_prompts()
     try:
-        AnalysisRequest.from_data(settings.analysis_rules(), {'id': 'validation', 'jd': '配置校验'})
         return settings, OllamaConfig(enabled=True, **{k: v for k, v in options.items() if k != 'check_limit'})
     except AnalysisError as exc:
         raise ValueError(str(exc)) from exc
@@ -139,33 +140,73 @@ class AnalysisRuntime:
         return result, False
 
     @staticmethod
-    def list_screen_key(rules, card, config, metadata):
-        summary = {
-            'title': str(card.get('title') or ''),
-            'company': str(card.get('company') or ''),
-            'salary': str(card.get('salary') or ''),
-            'requirements': [str(item) for item in (card.get('requirements') or [])][:20],
+    def score_jd_key(expectations, rules, job, config, metadata, prompts):
+        spec = prompts['jd_score']
+        job_payload = {
+            'title': str(job.get('title') or ''),
+            'salary': str(job.get('salary') or ''),
+            'requirements': [str(item) for item in (job.get('requirements') or [])][:30],
+            'jd': str(job.get('jd') or ''),
         }
-        return digest({'kind': 'list_screen', 'card': summary, 'rules': rules,
-                       'prompt': ollama.LIST_SCREEN_PROMPT,
-                       'prompt_version': ollama.LIST_SCREEN_PROMPT_VERSION,
-                       'schema': LIST_SCREEN_SCHEMA, 'service': config.base_url,
+        return digest({'kind': 'jd_score', 'expectations': str(expectations or '').strip(),
+                       'rules': rules or [], 'job': job_payload,
+                       'prompt': spec['system_prompt'], 'prompt_version': spec['version'],
+                       'schema': spec['output_schema'], 'service': config.base_url,
                        'model': metadata['selected'], 'details': metadata['details'],
                        'service_version': metadata['check']['version'], 'parameters': asdict(config)})
 
-    def screen_list_card(self, analyzer, rules, card, metadata, stopped, gate):
-        key = self.list_screen_key(rules, card, analyzer.config, metadata)
+    def score_jd(self, analyzer, expectations, job, metadata, stopped, gate, *, rules=None):
+        key = self.score_jd_key(expectations, rules, job, analyzer.config, metadata, analyzer.prompts)
+        schema = analyzer.prompts['jd_score']['output_schema']
         with gate:
             check_stop(stopped)
             cached = copy.deepcopy(self.cache.get(key))
             if cached is not None:
                 self.cache.move_to_end(key)
         if cached is not None:
-            result = validate_list_screen(cached)
+            result = validate_score_result(cached, schema=schema)
             check_stop(stopped)
             return result, True
-        result = self.call(lambda: analyzer.screen_list_card(rules, card), stopped)
-        result = validate_list_screen(result)
+        result = self.call(lambda: analyzer.score_jd(expectations, job, rules=rules), stopped)
+        result = validate_score_result(result, schema=schema)
+        with gate:
+            check_stop(stopped)
+            self.cache[key] = copy.deepcopy(result)
+            self.cache.move_to_end(key)
+            while len(self.cache) > self.capacity:
+                self.cache.popitem(last=False)
+        return result, False
+
+    @staticmethod
+    def list_screen_key(rules, card, config, metadata, *, expectations='', prompts=None):
+        spec = (prompts or load_ai_prompts())['list_screen']
+        summary = {
+            'title': str(card.get('title') or ''),
+            'salary': str(card.get('salary') or ''),
+            'requirements': [str(item) for item in (card.get('requirements') or [])][:20],
+        }
+        return digest({'kind': 'list_screen', 'card': summary,
+                       'expectations': str(expectations or '').strip(), 'rules': rules or [],
+                       'prompt': spec['system_prompt'], 'prompt_version': spec['version'],
+                       'schema': spec['output_schema'], 'service': config.base_url,
+                       'model': metadata['selected'], 'details': metadata['details'],
+                       'service_version': metadata['check']['version'], 'parameters': asdict(config)})
+
+    def screen_list_card(self, analyzer, rules, card, metadata, stopped, gate, *, expectations=''):
+        key = self.list_screen_key(rules, card, analyzer.config, metadata,
+                                   expectations=expectations, prompts=analyzer.prompts)
+        schema = analyzer.prompts['list_screen']['output_schema']
+        with gate:
+            check_stop(stopped)
+            cached = copy.deepcopy(self.cache.get(key))
+            if cached is not None:
+                self.cache.move_to_end(key)
+        if cached is not None:
+            result = validate_list_screen(cached, schema=schema)
+            check_stop(stopped)
+            return result, True
+        result = self.call(lambda: analyzer.screen_list_card(rules, card, expectations=expectations), stopped)
+        result = validate_list_screen(result, schema=schema)
         with gate:
             check_stop(stopped)
             self.cache[key] = copy.deepcopy(result)
@@ -269,16 +310,37 @@ class AnalysisRunner:
 
     def run(self):
         settings, model_config = validate_desktop(self.config)
+        prompts = load_ai_prompts()
         session_id = uuid.uuid4().hex
         records, stopped = self.records, self.stopped
-        analyzer = StopAwareAnalyzer(model_config, stopped, trace=lambda event: records.write(
+        analyzer = StopAwareAnalyzer(model_config, stopped, prompts=prompts, trace=lambda event: records.write(
             'http', {**event, 'session_id': session_id, 'discarded_after_stop': stopped.is_set()}))
-        self.records.write('session', {'config': self.config, 'prompt': ollama.SYSTEM_PROMPT,
-                                      'prompt_version': ollama.PROMPT_VERSION, 'schema': ANALYSIS_SCHEMA})
+        self.records.write('session', {
+            'config': self.config,
+            'prompt_source': prompts['source_path'],
+            'jd_score_version': prompts['jd_score']['version'],
+            'list_screen_version': prompts['list_screen']['version'],
+        })
+        local_started = False
         for attempt in range(SERVICE_FAILURE_LIMIT):
             try:
                 metadata = self.runtime.call(lambda: model_metadata(analyzer), self.stopped)
                 break
+            except ConnectionError as exc:
+                self.records.write('service_error', {'attempt': attempt + 1, 'error': str(exc)})
+                if not local_started:
+                    local_started = True
+                    try:
+                        from ..setup.service import start_existing_local_service
+                        self.runtime.call(lambda: start_existing_local_service(self.config), self.stopped)
+                        self.log('已自动启动本机模型服务')
+                        continue
+                    except (ValueError, AnalysisError, OSError):
+                        pass
+                if attempt + 1 == SERVICE_FAILURE_LIMIT:
+                    raise RuntimeError(f'模型服务持续不可用，已结束{self.task_label}任务') from exc
+                if self.stopped.wait(.2):
+                    raise InterruptedError
             except SERVICE_ERRORS as exc:
                 self.records.write('service_error', {'attempt': attempt + 1, 'error': str(exc)})
                 if attempt + 1 == SERVICE_FAILURE_LIMIT:
@@ -286,15 +348,13 @@ class AnalysisRunner:
                 if self.stopped.wait(.2):
                     raise InterruptedError
         self.records.write('model', metadata)
-        previous_trial = self.config.get('setup', {}).get('last_trial_context')
-        if previous_trial:
-            from ..setup.service import threshold_context
-            if previous_trial != threshold_context(self.config, metadata):
-                self.log('模型、量化、规则或推理参数已变化，请重新验证阈值；旧试跑不代表当前阈值已校准')
-        self.log(self.start_message)
+        threshold = settings.scoring.pass_threshold
+        self.log(f'{self.task_label}已开始（模型：{model_config.model}，通过分：{threshold:g}）')
         failures = 0
         cards = None
         started = time.monotonic()
+        expectations = settings.expectations
+        explicit_rules = settings.analysis_rules() if settings.rules else None
         try:
             while self.state.get('pending') or self._has_budget():
                 check_stop(self.stopped)
@@ -314,37 +374,44 @@ class AnalysisRunner:
                         self.state['pending'] = pending
                         self.state['checked'] += 1
                         self.notify(self.state)
+                    self.log(f"[{self.state['checked']}] 检查：{card['title']}")
                 card = pending['card']
                 reason = list_skip_reason(self.config['filters'], card, ai_enabled=True)
                 if reason:
+                    self.log(f"  → 跳过（{reason}）")
                     self._finish(card, 'skip', {'card': card['key'], 'reverse_excluded': reason})
                     continue
                 if (self.config['ai'].get('list_screening') and 'job' not in pending
                         and 'list_screen' not in pending):
                     try:
                         screen_result, screen_hit = self.runtime.screen_list_card(
-                            analyzer, settings.analysis_rules(), card, metadata, self.stopped, self.gate)
+                            analyzer, explicit_rules, card, metadata, self.stopped, self.gate,
+                            expectations=expectations)
                         check_stop(self.stopped)
                         pending['list_screen'] = screen_result
                         self.records.write('list_screen', {'card': card['key'], 'result': screen_result,
                                                            'cache_hit': screen_hit})
-                        if screen_result['decision'] == 'skip':
+                        decision = screen_result['decision']
+                        if decision == 'skip':
+                            self.log(f"  → 列表粗筛跳过：{screen_result['reason']}")
                             self._finish(card, 'skip', {'card': card['key'], 'list_screen': screen_result})
                             failures = 0
                             continue
-                        if (screen_result['decision'] == 'direct_apply'
+                        if (decision == 'direct_apply'
                                 and self.config['ai'].get('fast_apply_on_clear_match')
                                 and self._can_direct_apply()):
+                            self.log(f"  → 列表粗筛直投：{screen_result['reason']}")
                             self._direct_apply(card, screen_result)
                             cards = None
                             failures = 0
                             continue
+                        self.log(f"  → 列表粗筛：查看详情（{screen_result['reason']}）")
                     except AnalysisError as exc:
                         self.records.write('list_screen_error', {'card': card['key'], 'code': exc.code,
                                                                  'message': str(exc)})
                         if isinstance(exc, ModelUnavailable):
                             raise RuntimeError(f'所选模型不可用，已结束{self.task_label}任务') from exc
-                        # On transient/parse error in coarse screen, fall back to full JD inspection.
+                        self.log(f"  → 列表粗筛异常（{exc}），转为读取详情")
                 if 'job' not in pending:
                     read = self._collect(card, resumed)
                     self.records.write('collection', read.to_dict())
@@ -353,8 +420,6 @@ class AnalysisRunner:
                     if not self._read_usable(read):
                         returned = read.return_status == 'complete'
                         if not returned:
-                            # A failed open can leave us on the list; confirming
-                            # that state needs no blind Back or extra tap.
                             try:
                                 cards = self.workflow.wait_job_list()
                                 returned = True
@@ -362,10 +427,11 @@ class AnalysisRunner:
                                 raise
                             except (OSError, RuntimeError):
                                 pass
+                        self.log(f"  → 读取详情失败（{read.reason}），已跳过")
                         self._finish(card, 'failure', {'card': card['key'], 'error': 'jd_read_failed',
                                                         'reason': read.reason, 'return_status': read.return_status})
                         if not returned:
-                            raise RuntimeError('读取失败且未确认返回列表，已结束；请返回列表后继续')
+                            raise RuntimeError(f'读取详情失败（{read.reason}）且未确认返回列表，已暂停')
                         continue
                     job = saved_job(read.to_dict())
                     # Collector IDs change per read; content defines analysis identity.
@@ -373,20 +439,21 @@ class AnalysisRunner:
                     pending['job'] = job
                 job = pending['job']
                 try:
-                    self.records.write('analysis_input', {'rules': settings.analysis_rules(), 'job': job,
-                                                         'parameters': self.config['analysis']})
-                    metadata = self.runtime.call(lambda: model_metadata(analyzer), self.stopped)
-                    self.records.write('model_at_analysis', metadata)
-                    request = AnalysisRequest.from_data(settings.analysis_rules(), job)
+                    self.records.write('analysis_input', {'expectations': expectations, 'job': job,
+                                                          'parameters': self.config['analysis']})
                     analysis_start = time.monotonic()
-                    analysis, hit = self.runtime.analyze(analyzer, request, metadata, self.stopped, self.gate)
+                    score_result, hit = self.runtime.score_jd(
+                        analyzer, expectations, job, metadata, self.stopped, self.gate, rules=explicit_rules)
                     check_stop(self.stopped)
-                    # Always score again using current weights, critical flags and threshold.
-                    scoring = score_job(settings, job, analysis)
-                    self._finish(card, scoring['decision'], {'job': job, 'analysis': analysis, 'scoring': scoring,
-                                 'cache_hit': hit, 'analysis_elapsed_s': time.monotonic() - analysis_start})
+                    elapsed = time.monotonic() - analysis_start
+                    scoring = evaluate_model_score(score_result, threshold)
+                    verdict = '通过' if scoring['decision'] == 'pass' else '跳过'
+                    self.log(f"  → AI 评分：{scoring['score']:g} 分（{verdict}，{elapsed:.1f}s）— {scoring['reason']}")
+                    self._finish(card, scoring['decision'], {'job': job, 'analysis': score_result, 'scoring': scoring,
+                                 'cache_hit': hit, 'analysis_elapsed_s': elapsed})
                     failures = 0
                 except AnalysisError as exc:
+                    self.log(f"  → AI 分析失败：{exc}")
                     self._finish(card, 'failure', {'job': job, 'error': {'code': exc.code, 'message': str(exc)}})
                     if isinstance(exc, ModelUnavailable):
                         raise RuntimeError(f'所选模型不可用，已结束{self.task_label}任务') from exc

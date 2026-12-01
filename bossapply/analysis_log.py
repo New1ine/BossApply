@@ -1,6 +1,5 @@
-"""Readable diagnostics derived from recorded events, never model input or policy."""
+"""Readable, concise diagnostics derived from recorded events, never model input or policy."""
 import base64
-import hashlib
 import json
 import re
 
@@ -32,80 +31,125 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
 
 
-def _job(job):
-    jd = job.get('jd', '')
-    if not isinstance(jd, str):
-        jd = ''
-    lines = [f"岗位：{job.get('title', '')} / {job.get('company', '')} / ID {job.get('id', '')}",
-             f"所记录 JD 原文：{len(jd)} 字符；SHA256 {hashlib.sha256(jd.encode('utf-8')).hexdigest()}",
-             '以下分段仅帮助阅读日志，按原文标题划分；不拆分请求、不截断 JD、不自动生成用户规则。']
-    for index, section in enumerate(jd_sections(jd), 1):
-        lines += [f"[分段 {index}：{section['heading']}；原文字符 {section['start']}:{section['end']}；起始行 {section['line_start']}]",
-                  section['text']]
-    return '\n'.join(lines)
+def _card_title(card):
+    if isinstance(card, (list, tuple)) and card:
+        return str(card[0])
+    return str(card or '')
+
+
+def _shorten(text, limit=300):
+    text = str(text or '').strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + f'…（共 {len(text)} 字）'
 
 
 def readable_event(kind, value):
-    """Return a projection; analysis.jsonl always retains the original event."""
+    """Return a clean human-readable summary; analysis.jsonl always retains the full event."""
     if kind == 'workflow' and isinstance(value, str):
-        return '原自动化/阶段计时记录\n' + value
+        return value
     if not isinstance(value, dict):
         return ''
     if kind == 'task':
-        return '任务启动/恢复\n' + _json(value)
+        mode_map = {'delivery': '普通投递', 'ai_delivery': 'AI 投递', 'analysis': '只分析'}
+        mode = mode_map.get(value.get('mode'), str(value.get('mode') or ''))
+        action = '恢复任务' if value.get('resuming') else '启动任务'
+        return f'{action}｜模式：{mode}'
     if kind == 'session':
         config = value.get('config', {})
         ai = config.get('ai', {})
-        return ('筛选规范\n输入只有岗位规则和完整 JD；模型返回状态及 JD 原文依据，程序评分。\n'
-                '日志用于人工排查/调整提示或规则，不会自动训练模型；规则或模型变化后重新验证阈值。\n'
-                f"提示版本：{value.get('prompt_version')}\n"
-                '岗位预期：' + ai.get('expectations', '') + '\n'
-                '显式规则：' + _json(ai.get('rules', [])) + '\n'
-                '程序评分设置：' + _json(ai.get('scoring', {})) + '\n'
-                '实际系统提示：\n' + value.get('prompt', '') + '\n'
-                '模型输出 Schema：\n' + _json(value.get('schema')))
-    if kind in ('collection', 'resume_recovery', 'resume_reader_rebind'):
-        frames = []
-        for index, snapshot in enumerate(value.get('snapshots', []), 1):
-            frames += [f"[实际采集帧 {index}]",
-                       _json({key: item for key, item in snapshot.items() if key != 'blocks'}),
-                       '当前控件读出的正文块（可能与相邻帧重叠；不是独立模型请求）：',
-                       _json(snapshot.get('blocks', []))]
-        return (f"JD 采集：{value.get('status')}；原因 {value.get('reason')}；"
-                f"耗时 {value.get('elapsed_s')} 秒；展开 {len(value.get('expansions', []))} 次；"
-                f"滑动 {value.get('scrolls')} 次；返回 {value.get('return_status')}\n"
-                + '\n'.join(frames) + '\n最终采集正文（失败时仅为已采集片段，不会冒充完整 JD）：\n'
-                + _job({'jd': value.get('jd', ''), 'id': value.get('collection_id', ''),
-                        **{k: value.get(k, {}).get('value', '') for k in ('title', 'company')}}))
-    if kind == 'analysis_input':
-        return ('准备匹配（缓存命中时也保留实际输入）\n' + _job(value['job']) + '\n'
-                '用户规则：\n' + _json(value['rules']) + '\n'
-                '推理参数：\n' + _json(value['parameters']))
-    if kind in ('model', 'model_at_analysis'):
-        return '目标服务模型摘要及量化（用于缓存失效核对）\n' + _json(value)
-    if kind == 'http' and value.get('path') == '/api/chat':
-        raw = base64.b64decode(value.get('raw_response_base64', ''), validate=True).decode('utf-8', errors='replace')
-        return (f"模型 HTTP 请求/原始响应；耗时 {value.get('elapsed_s')} 秒；HTTP {value.get('http_status')}；"
-                f"响应完整 {value.get('response_complete')}；停止后废弃 {value.get('discarded_after_stop', False)}\n"
-                '停止后废弃的响应不能评分或触发动作；客户端退出不等于服务端推理终止。\n'
-                '实际请求（含模型、预算、系统提示、完整岗位输入及输出 Schema）：\n'
-                + _json(value.get('request')) + '\n原始响应（未修复、未补写）：\n' + raw)
-    if kind in ('analysis_before_delivery', 'result', 'trial_result'):
-        lines = [('投递交接前分析记录（此时尚不代表发送成功）' if kind == 'analysis_before_delivery' else '分析结果')]
-        if 'job' in value:
-            lines.append('岗位 ID：' + value['job'].get('id', ''))
-        if 'analysis' in value:
-            lines += ['模型结构化返回（经 Schema 和原文引用校验）：', _json(value['analysis'])]
-        if 'scoring' in value:
-            lines += ['程序评分：100 × Σ(软规则权重 × 状态系数) / 全部软规则权重；未知不缩小分母。',
-                      '符合=1、部分符合=所配置系数（默认0.5）、不符/未知=0；用户硬冲突否决，核心未知不放行。',
-                      _json(value['scoring'])]
-        if 'error' in value:
-            lines += ['读取/模型/校验失败：', _json(value['error'])]
-        lines += ['阶段记录：', _json({k: v for k, v in value.items() if k not in ('job', 'analysis', 'scoring')})]
+        analysis = config.get('analysis', {})
+        scoring = ai.get('scoring', {})
+        lines = [
+            f"模型：{analysis.get('model') or '未配置'}（服务：{analysis.get('base_url') or ''}）",
+            f"通过分数：{scoring.get('pass_threshold', 65)}｜列表粗筛：{'开启' if ai.get('list_screening') else '关闭'}｜明显对口直投：{'开启' if ai.get('fast_apply_on_clear_match') else '关闭'}",
+        ]
+        if value.get('prompt_source'):
+            lines.append(f"提示词配置：{value['prompt_source']}（打分 {value.get('jd_score_version', '')} / 粗筛 {value.get('list_screen_version', '')}）")
+        if ai.get('expectations'):
+            lines.append('岗位预期：' + ai['expectations'].strip().replace('\n', ' / '))
         return '\n'.join(lines)
+    if kind in ('model', 'model_at_analysis'):
+        check = value.get('check') or {}
+        selected = value.get('selected') or {}
+        details = (selected.get('details') or {}) if isinstance(selected, dict) else {}
+        name = selected.get('name') or check.get('model') or '未知模型'
+        params = details.get('parameter_size') or ''
+        quant = details.get('quantization_level') or ''
+        ver = check.get('version') or ''
+        meta = ' / '.join(part for part in (params, quant, f'Ollama {ver}' if ver else '') if part)
+        return f"模型就绪：{name}" + (f"（{meta}）" if meta else '')
+    if kind == 'list_screen':
+        result = value.get('result') or {}
+        decision_map = {'skip': '跳过', 'direct_apply': '直接投递', 'inspect_jd': '查看详情'}
+        decision = decision_map.get(result.get('decision'), str(result.get('decision') or ''))
+        cache_tag = '（缓存）' if value.get('cache_hit') else ''
+        return f"列表粗筛{_card_title(value.get('card'))} → {decision}{cache_tag}｜{result.get('reason', '')}"
+    if kind == 'list_screen_error':
+        return f"列表粗筛异常：{_card_title(value.get('card'))}｜{value.get('code', '')}: {value.get('message', '')}"
+    if kind == 'direct_apply_before_delivery':
+        screen = value.get('list_screen') or {}
+        return f"列表直投准备：{_card_title(value.get('card'))}｜{screen.get('reason', '')}"
+    if kind in ('collection', 'resume_recovery', 'resume_reader_rebind'):
+        title = (value.get('title') or {}).get('value', '') if isinstance(value.get('title'), dict) else ''
+        jd = str(value.get('jd') or '')
+        status = value.get('status')
+        reason = value.get('reason')
+        elapsed = value.get('elapsed_s')
+        elapsed_text = f"{elapsed:.2f}s" if isinstance(elapsed, (int, float)) else str(elapsed)
+        header = (f"JD 采集：{title or _card_title(value.get('job_key'))}｜状态：{status}（{reason}）｜"
+                  f"耗时 {elapsed_text}｜滑动 {value.get('scrolls', 0)} 次｜正文 {len(jd)} 字")
+        if jd:
+            return header + '\nJD 摘要：' + _shorten(jd, 240)
+        return header
+    if kind == 'analysis_input':
+        job = value.get('job') or {}
+        jd = str(job.get('jd') or '')
+        return f"提交模型打分：{job.get('title') or job.get('id', '')}（JD {len(jd)} 字）"
+    if kind == 'http' and value.get('path') == '/api/chat':
+        elapsed = value.get('elapsed_s')
+        elapsed_text = f"{elapsed:.2f}s" if isinstance(elapsed, (int, float)) else str(elapsed)
+        reply = ''
+        try:
+            raw = base64.b64decode(value.get('raw_response_base64', ''), validate=True).decode('utf-8', errors='replace')
+            parsed = json.loads(raw)
+            content = ((parsed.get('message') or {}).get('content') or '').strip()
+            if content:
+                reply = '｜输出：' + _shorten(content.replace('\n', ' '), 180)
+        except Exception:
+            pass
+        return f"模型调用 /api/chat｜HTTP {value.get('http_status')}｜耗时 {elapsed_text}{reply}"
+    if kind in ('analysis_before_delivery', 'result', 'trial_result'):
+        if 'reverse_excluded' in value:
+            return f"初筛跳过：{_card_title(value.get('card'))}｜{value['reverse_excluded']}"
+        if 'error' in value:
+            title = _card_title(value.get('card')) or (value.get('job') or {}).get('title', '')
+            err = value['error']
+            if isinstance(err, dict):
+                err_text = f"{err.get('code', '')}: {err.get('message', '')}"
+            else:
+                reason = value.get('reason')
+                err_text = f"{err}（{reason}）" if reason else str(err)
+            return f"分析失败：{title}｜{err_text}"
+        scoring = value.get('scoring') or {}
+        if scoring:
+            job = value.get('job') or {}
+            title = job.get('title') or _card_title(value.get('card')) or job.get('id', '')
+            score = scoring.get('score')
+            threshold = scoring.get('pass_threshold')
+            label = scoring.get('decision_label') or scoring.get('decision') or ''
+            reason = scoring.get('reason') or '；'.join(scoring.get('reasons') or [])
+            elapsed = value.get('analysis_elapsed_s')
+            elapsed_text = f"｜耗时 {elapsed:.2f}s" if isinstance(elapsed, (int, float)) else ''
+            prefix = '试跑结果' if kind == 'trial_result' else 'AI 评分结果'
+            return f"{prefix}：{title} → {score} 分（阈值 {threshold}，{label}）{elapsed_text}\n理由：{reason}"
+        return ''
     if kind == 'delivery_confirmation':
-        return ('原自动化实际成功确认（AI 通过不计成功）\n' + _json(value))
+        confirmed = value.get('confirmed')
+        status = '投递成功' if confirmed is True else '跳过（不可沟通）' if confirmed is False else '待确认'
+        tag = '（列表直投）' if value.get('direct_apply') else ''
+        return f"投递确认{tag}：{_card_title(value.get('card'))} → {status}"
     if kind in ('task_error', 'service_error', 'device_error', 'delivery_recovery', 'setup_error'):
-        return kind + '\n' + _json(value)
+        msg = value.get('message') or value.get('error') or _json(value)
+        return f"[{kind}] {msg}"
     return ''

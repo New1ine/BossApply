@@ -198,6 +198,27 @@ class _DeliveryTask:
     records: Records | None = None
 
 
+def _is_product_workflow_log(line):
+    """Filter verbose automation/timing internals so the main UI only shows product-level progress."""
+    if not isinstance(line, str) or not line.strip():
+        return False
+    prefixes = (
+        '正在检查：',
+        '已跳过：',
+        '跳过职位：',
+        '招呼已确认',
+        '确认招呼时超时',
+        '当前职位的招呼结果待确认',
+        '已确认 BOSS 直聘沟通提示',
+        '图片发送流程完成',
+        '图片未确认',
+        '顶部确认后已回到聊天页',
+        '职位列表未再出现新的完整职位',
+        '本轮完成：',
+    )
+    return line.startswith(prefixes)
+
+
 class Controller:
     def __init__(self):
         self.lock = threading.Lock()
@@ -301,7 +322,11 @@ class Controller:
                     runner(adb, cfg, task.checkpoint, task.analysis, self.analysis_runtime,
                            self.stop_event, self.lock, records, notify, self.log, **extra).run()
                 else:
-                    Workflow(adb, cfg, log=lambda line: records.write('workflow', line), progress=self.progress,
+                    def delivery_log(line):
+                        records.write('workflow', line)
+                        if _is_product_workflow_log(line):
+                            self.log(line)
+                    Workflow(adb, cfg, log=delivery_log, progress=self.progress,
                              checkpoint=task.checkpoint, resuming=resuming).run()
                     self.log('投递任务完成')
         except InterruptedError:
@@ -376,6 +401,8 @@ class Controller:
                 changes = reader_settings.get('device', {})
                 if reader_device in (None, original_device) and 'ui_reader' in changes:
                     device['ui_reader'] = changes['ui_reader']
+                if 'filters' in reader_settings:
+                    config['filters'] = copy.deepcopy(reader_settings['filters'])
                 task = replace(task, config=normalize_config(config))
             return self._start_worker(task, resuming=True)
 

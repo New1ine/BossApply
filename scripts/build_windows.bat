@@ -68,6 +68,7 @@ python.exe -I -m PyInstaller --noconfirm --clean --noupx --onefile --windowed --
     --add-binary "%ADB_SOURCE%\AdbWinApi.dll:platform-tools" ^
     --add-binary "%ADB_SOURCE%\AdbWinUsbApi.dll:platform-tools" ^
     --add-data "build\scroll-gesture-bundle\ScrollGesture.jar:android-probe" ^
+    --add-data "bossapply\analysis\ai_prompts.json:bossapply/analysis" ^
     %ADB_NOTICE% %UI_PROBE% gui.py
 if errorlevel 1 exit /b 1
 if not exist "%STAGING_DIR%\BossApply.exe" (

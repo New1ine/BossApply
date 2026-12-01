@@ -13,7 +13,7 @@ import uuid
 
 from .adb_client import AdbTimeoutError
 from .list_state import job_list_state
-from .uixml import node_id, query, rect
+from .uixml import clean_job_title, node_id, query, rect
 from .workflow import CHAT_INPUT, UiTimeoutError
 
 
@@ -34,6 +34,7 @@ START_LABELS = {"职位描述", "职位介绍"}
 END_LABELS = {"公司介绍", "公司信息", "工作地址", "工作地点", "公司地址", "工商信息", "招聘者", "BOSS信息"}
 MISSING_LABELS = {"暂无职位描述", "暂无岗位描述", "该职位暂无描述"}
 EXPAND_LABELS = {"展开", "展开全部", "查看全部", "查看完整职位描述"}
+NON_BODY_EXPAND_IDS = {"btn_word"}
 
 
 @dataclass
@@ -64,6 +65,22 @@ class JobDetailResult:
 
     def to_dict(self):
         return asdict(self)
+
+
+def title_matches(detail_title, card_title):
+    """Match job title ignoring company name and BOSS badge placeholders, allowing ellipsis truncation."""
+    a = clean_job_title(detail_title)
+    b = clean_job_title(card_title)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    for truncated, full in ((b, a), (a, b)):
+        if truncated.endswith(("…", "...")):
+            prefix = re.sub(r"(?:…+|\.{3,})$", "", truncated).strip()
+            if len(prefix) >= 2 and full.startswith(prefix):
+                return True
+    return False
 
 
 def _label(node):
@@ -134,6 +151,7 @@ class DetailSnapshot:
     window_id: str | None
     body_bounds: list[tuple] = field(default_factory=list)
     identity_ambiguous: bool = False
+    raw_title: str = ""
 
 
 def parse_detail(root):
@@ -151,10 +169,15 @@ def parse_detail(root):
         return list(dict.fromkeys(_label(node).strip() for node in nodes
                                   if node_id(node) in ids and _label(node).strip()))
 
-    titles, companies = values(TITLE_IDS), values(COMPANY_IDS)
+    raw_titles = list(dict.fromkeys(_label(node) for node in nodes
+                                    if node_id(node) in TITLE_IDS and _label(node).strip()))
+    titles = [clean_job_title(t) for t in raw_titles if clean_job_title(t)]
+    companies = values(COMPANY_IDS)
     native_body = any(node_id(node) == "tv_description" for node in nodes)
     if native_body and not titles:
-        titles = values({"tv_title"})
+        raw_titles = list(dict.fromkeys(_label(node) for node in nodes
+                                        if node_id(node) == "tv_title" and _label(node).strip()))
+        titles = [clean_job_title(t) for t in raw_titles if clean_job_title(t)]
     if not companies:
         companies = list(dict.fromkeys(text.split(" • ", 1)[0].strip()
                                        for text in values({"tv_boss_title"}) if " • " in text))
@@ -199,7 +222,7 @@ def parse_detail(root):
         for node in scope[lo:hi]:
             if parents.get(node) not in candidates:
                 selected.extend(_texts(node))
-    blocked = (any(_label(node).strip() in EXPAND_LABELS for node in nodes)
+    blocked = (any(_label(node).strip() in EXPAND_LABELS and node_id(node) not in NON_BODY_EXPAND_IDS for node in nodes)
                or any(text.rstrip().endswith("查看更多") for _, text in selected))
     loading = any(node.get("class", "").endswith("ProgressBar") for node in nodes)
     clipped = any(not _inside(rect(node), viewport) for node, _ in selected)
@@ -220,7 +243,7 @@ def parse_detail(root):
         head_visible, tail_visible, horizontal,
         [text for node, text in selected if not _overlaps(rect(node), viewport)], loading,
         viewport, container is not None, root.get("window-id"), [rect(node) for node, _ in content],
-        len(titles) > 1 or len(companies) > 1,
+        len(titles) > 1, raw_titles[0] if raw_titles else "",
     )
 
 
@@ -248,9 +271,15 @@ def merge_jd(previous, blocks):
 
 
 class JobDetailCollector:
+    COMPONENT_STEP_BUDGET = 6.0
+    COMMAND_STEP_BUDGET = 18.0
+
     def __init__(self, workflow):
         self.workflow = workflow
         self.adb = workflow.adb
+
+    def _step_budget(self):
+        return self.COMPONENT_STEP_BUDGET if self.workflow._component_mode else self.COMMAND_STEP_BUDGET
 
     def _stable_snapshot(self, deadline, *, after_scroll=False, expanding=None):
         previous = None
@@ -319,14 +348,19 @@ class JobDetailCollector:
             window_id = None
             while True:
                 self.adb.check_stop()
-                snapshot = self._stable_snapshot(deadline, after_scroll=result.scrolls > 0, expanding=expanding)
+                step_deadline = min(deadline, time.monotonic() + self._step_budget())
+                snapshot = self._stable_snapshot(
+                    step_deadline,
+                    after_scroll=result.scrolls > 0,
+                    expanding=expanding,
+                )
                 last = snapshot
                 expansion_matches = expanding is not None and self._expanded_matches(expanding, snapshot, key)
                 if expanding is not None and not expansion_matches:
                     result.reason = 'expand_identity_unconfirmed'
                     break
                 if not expansion_matches and not self._bound_to_job(snapshot, key, result):
-                    result.reason = "identity_mismatch" if snapshot.title and snapshot.company else "identity_unconfirmed"
+                    result.reason = "identity_mismatch" if snapshot.title else "identity_unconfirmed"
                     break
                 if result.snapshots and snapshot.window_id != window_id:
                     result.reason = "window_changed"
@@ -341,7 +375,7 @@ class JobDetailCollector:
                             # vertical scroll; retain the already observed tags.
                             if set(value).issubset(previous.value):
                                 continue
-                        if previous.source == "detail" and previous.value != value:
+                        if name != "company" and previous.source == "detail" and previous.value != value:
                             result.reason = "metadata_changed"
                             return result
                         setattr(result, name, FieldRead(value, ReadStatus.COMPLETE, "detail"))
@@ -380,7 +414,8 @@ class JobDetailCollector:
                     remaining = deadline - time.monotonic()
                     if remaining < 5.5:
                         raise UiTimeoutError('展开正文等待预算不足')
-                    event = self.workflow._adb_call('expand_job_description', key[0], snapshot.blocks[0],
+                    expand_title = snapshot.raw_title or key[0]
+                    event = self.workflow._adb_call('expand_job_description', expand_title, snapshot.blocks[0],
                                                     timeout=min(10, remaining))
                     result.expansions.append(event)
                     if event['ok']:
@@ -459,7 +494,7 @@ class JobDetailCollector:
 
     @staticmethod
     def _expanded_matches(before, after, key):
-        if (after.identity_ambiguous or after.title != key[0] or after.company not in ('', key[1])
+        if (after.identity_ambiguous or not title_matches(after.title, key[0])
                 or before.window_id != after.window_id or len(before.blocks) != 1 or len(after.blocks) != 1
                 or after.blocked):
             return False
@@ -472,12 +507,10 @@ class JobDetailCollector:
     def _bound_to_job(snapshot, key, result):
         if snapshot.identity_ambiguous:
             return False
-        if (snapshot.title, snapshot.company) == key:
+        if title_matches(snapshot.title, key[0]):
             return True
-        # A full persistent title plus the identical, already bound TextView
-        # content is evidence across our own scroll. Do not attach new prose or
-        # accept a conflicting company when its header disappears.
-        return bool(result.snapshots and snapshot.title == key[0] and not snapshot.company
+        # A scrolled viewport may hide the title; identical body on the same window retains binding.
+        return bool(result.snapshots and not snapshot.title
                     and snapshot.blocks and snapshot.blocks == result.snapshots[-1]["blocks"]
                     and snapshot.window_id == result.snapshots[-1]["window_id"])
 

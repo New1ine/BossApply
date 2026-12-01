@@ -194,23 +194,20 @@ class CompactIndexChips(ctk.CTkFrame):
         super().__init__(parent, fg_color="transparent", height=30)
         self.on_change = on_change
         self._items = []
+        self._chip_buttons = []
         self._adding = False
-
-        # Use a plain tk.Frame so it shrinks tightly to chip width instead of CTkFrame's 200px default.
-        self.chips_row = tk.Frame(self, bg=WHITE, height=28)
-        self.chips_row.pack(side="left")
 
         self.add_toggle = ctk.CTkButton(
             self, text="+", width=28, height=28, corner_radius=14,
             fg_color="#EAF1FF", hover_color="#D9E7FF", text_color=ACCENT,
             font=ctk.CTkFont(size=15, weight="bold"), command=self._open_add)
-        self.add_toggle.pack(side="left", padx=(2, 0))
+        self.add_toggle.pack(side="left")
 
         self.add_box = tk.Frame(self, bg=WHITE, height=28)
         self.add_entry = ctk.CTkEntry(
             self.add_box, width=52, height=28, corner_radius=8,
             border_color=BORDER, fg_color=WHITE, text_color=TEXT, placeholder_text="序号")
-        self.add_entry.pack(side="left", padx=(4, 4))
+        self.add_entry.pack(side="left", padx=(0, 4))
         self.add_entry.bind("<Return>", self._commit_add)
         self.add_entry.bind("<Escape>", lambda _e: self._close_add())
         self.add_ok = ctk.CTkButton(
@@ -230,17 +227,25 @@ class CompactIndexChips(ctk.CTkFrame):
         return list(self._items) or [1]
 
     def _render(self):
-        for child in self.chips_row.winfo_children():
-            child.destroy()
+        for btn in self._chip_buttons:
+            btn.destroy()
+        self._chip_buttons = []
+        self.add_toggle.pack_forget()
+        self.add_box.pack_forget()
         for val in self._items:
             text = str(val)
             width = 28 if len(text) <= 2 else 28 + (len(text) - 2) * 8
             chip = ctk.CTkButton(
-                self.chips_row, text=text, width=width, height=28, corner_radius=14,
+                self, text=text, width=width, height=28, corner_radius=14,
                 fg_color="#EAF1FF", hover_color="#FEE2E2", text_color=ACCENT,
                 font=ctk.CTkFont(size=12, weight="bold"),
                 command=lambda v=val: self._remove(v))
             chip.pack(side="left", padx=(0, 5))
+            self._chip_buttons.append(chip)
+        if self._adding:
+            self.add_box.pack(side="left")
+        else:
+            self.add_toggle.pack(side="left")
 
     def _remove(self, val):
         if val in self._items:
@@ -262,7 +267,7 @@ class CompactIndexChips(ctk.CTkFrame):
     def _close_add(self):
         self._adding = False
         self.add_box.pack_forget()
-        self.add_toggle.pack(side="left", padx=(4, 0))
+        self.add_toggle.pack(side="left")
         self.winfo_toplevel().focus_set()
 
     def _commit_add(self, event=None):
@@ -1019,7 +1024,7 @@ class Desktop(ctk.CTk):
                 ready = readiness_key(self._make_config()) == self._setup_ready_key
             except ValueError:
                 ready = False
-        suffix = ' · 已检测就绪' if ready else ' · 待检测'
+        suffix = ' · 已就绪' if ready else ' · 启动时自动检测'
         self.model_label.configure(text=f'当前模型：{model}{suffix}',
                                    text_color="#188264" if ready else TEXT)
 
@@ -1347,12 +1352,10 @@ class Desktop(ctk.CTk):
         if not self.save(quiet=True):
             return
         run_cfg = copy.deepcopy(self.cfg)
-        if run_cfg['ai']['enabled']:
-            from .setup.gui import readiness_key
-            if readiness_key(run_cfg) != self._setup_ready_key:
-                self._set_status('请先在“AI 服务与模型”中检测并应用当前模型')
-                self.open_ai_setup()
-                return
+        if run_cfg['ai']['enabled'] and not run_cfg['analysis'].get('model', '').strip():
+            self._set_status('请先在“AI 服务与模型”中选择模型')
+            self.open_ai_setup()
+            return
         run_cfg['device']['serial'], run_cfg['device']['port'] = selection
         try:
             started = CONTROLLER.start(run_cfg)
@@ -1373,7 +1376,12 @@ class Desktop(ctk.CTk):
         if self.closing or self.device_operation is not None:
             return
         try:
-            resumed = CONTROLLER.resume(self._reader_settings(), reader_device=self._automatic_reader_device)
+            current_cfg = self._make_config()
+            resume_updates = {
+                'device': {'ui_reader': current_cfg['device']['ui_reader']},
+                'filters': current_cfg['filters'],
+            }
+            resumed = CONTROLLER.resume(resume_updates, reader_device=self._automatic_reader_device)
         except (ValueError, RuntimeError) as err:
             messagebox.showerror("无法继续投递", str(err), parent=self)
             return
@@ -1543,7 +1551,8 @@ class Desktop(ctk.CTk):
         text = (f"已检查 {n}/{limit} · 通过 {counts.get('pass', 0)} · 跳过 {counts.get('skip', 0)} · "
                 f"待定 {counts.get('review', 0)} · 失败 {counts.get('failure', 0)}") if analysis else f"本次任务 {n} / {limit}"
         if state.get('mode') == 'ai_delivery':
-            text += f" · 已检查 {state['checked']} · 分析通过 {counts.get('pass', 0)}"
+            text = (f"已投递 {n} / {limit} · 已检查 {state['checked']} · "
+                    f"跳过 {counts.get('skip', 0)} · 失败 {counts.get('failure', 0)}")
         self.progress_count.configure(text=text)
         self.resume_btn.configure(text='继续只分析' if analysis else '继续投递')
         self.bar.set(n / limit if limit else 0)
