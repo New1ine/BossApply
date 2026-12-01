@@ -77,11 +77,45 @@ def section_title(parent, text):
     return label
 
 
-def bind_textbox_scroll(textbox):
-    """Isolate mouse-wheel scrolling to a CTkTextbox so outer CTkScrollableFrame doesn't scroll."""
+def _find_scrollable_frame(widget):
+    parent = getattr(widget, "master", None)
+    while parent is not None:
+        if isinstance(parent, ctk.CTkScrollableFrame):
+            return parent
+        parent = getattr(parent, "master", None)
+    return None
+
+
+def bind_textbox_scroll(textbox, *, require_focus=False):
+    """Isolate mouse-wheel scrolling to a CTkTextbox.
+
+    When require_focus is True, wheel events scroll the textbox only while it has focus;
+    otherwise wheel events are forwarded to the enclosing CTkScrollableFrame so hovering
+    over the textbox never blocks page scrolling.
+    """
     inner = textbox._textbox
 
+    def _forward_to_page(event, linux_units=None):
+        scroller = _find_scrollable_frame(textbox)
+        if scroller is None:
+            return
+        canvas = scroller._parent_canvas
+        if canvas.yview() == (0.0, 1.0):
+            return
+        if linux_units is not None:
+            canvas.yview_scroll(linux_units, "units")
+        elif sys.platform.startswith("win"):
+            canvas.yview("scroll", -int(event.delta / 6), "units")
+        elif sys.platform == "darwin":
+            canvas.yview("scroll", -int(event.delta), "units")
+
+    def _is_focused():
+        return (not require_focus) or (inner.focus_get() == inner)
+
     def _on_wheel(event):
+        if not _is_focused():
+            _forward_to_page(event)
+            return "break"
         if sys.platform == "darwin":
             delta = -int(event.delta)
         else:
@@ -93,15 +127,19 @@ def bind_textbox_scroll(textbox):
         return "break"
 
     def _on_linux_scroll(units):
-        def _handler(_event):
+        def _handler(event):
+            if not _is_focused():
+                _forward_to_page(event, linux_units=units)
+                return "break"
             inner.yview_scroll(units, "units")
             return "break"
         return _handler
 
-    inner.bind("<MouseWheel>", _on_wheel)
-    if not sys.platform.startswith("win") and sys.platform != "darwin":
-        inner.bind("<Button-4>", _on_linux_scroll(-1))
-        inner.bind("<Button-5>", _on_linux_scroll(1))
+    for target in (inner, textbox):
+        target.bind("<MouseWheel>", _on_wheel)
+        if not sys.platform.startswith("win") and sys.platform != "darwin":
+            target.bind("<Button-4>", _on_linux_scroll(-1))
+            target.bind("<Button-5>", _on_linux_scroll(1))
 
 
 def bind_dynamic_wrap(label, parent, pad=36):

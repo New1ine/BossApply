@@ -8,15 +8,15 @@ import unicodedata
 
 
 KEYWORD_SCOPES = (("", "岗位名称"), ("require_", "岗位要求"))
-WORKDAYS_PER_MONTH = Decimal('21.75')  # 5-day workweek standard monthly salary days
+WORKDAYS_PER_MONTH = Decimal('20')  # 5-day workweek clean conversion: 1K/month = 50 yuan/day
 
 
 def daily_to_monthly_k(daily_yuan):
-    return round(float(Decimal(str(daily_yuan)) * WORKDAYS_PER_MONTH / Decimal('1000')), 2)
+    return round(float(Decimal(str(daily_yuan)) * WORKDAYS_PER_MONTH / Decimal('1000')), 1)
 
 
 def monthly_k_to_daily(monthly_k):
-    return round(float(Decimal(str(monthly_k)) * Decimal('1000') / WORKDAYS_PER_MONTH), 1)
+    return int(round(float(Decimal(str(monthly_k)) * Decimal('1000') / WORKDAYS_PER_MONTH)))
 
 
 DEFAULT_FILTERS = {

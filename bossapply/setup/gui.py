@@ -140,6 +140,7 @@ class SetupPanel(ctk.CTkFrame):
         self._suspend_traces = False
         self._last_message = ''
         self._user_picked_model = False
+        self._external_locked = False
 
         # --- Card: AI 模型 ---
         model_card = card(self)
@@ -207,10 +208,12 @@ class SetupPanel(ctk.CTkFrame):
             footer_row, text="编辑提示词", height=28, width=88, corner_radius=7,
             font=ctk.CTkFont(size=FS_CAPTION), command=self.open_prompts_file)
         self.prompt_btn.pack(side="left", padx=(0, 6))
+        self.controls.append(self.prompt_btn)
         self.prompt_reset_btn = ctk.CTkButton(
             footer_row, text="恢复默认", height=28, width=72, corner_radius=7,
             fg_color=NEUTRAL_BG, hover_color="#E1E6EF", text_color=MUTED,
             font=ctk.CTkFont(size=FS_CAPTION), command=self.reset_prompts_file)
+        self.controls.append(self.prompt_reset_btn)
         self.prompt_badge = ctk.CTkLabel(
             footer_row, text="已自定义", text_color=ACCENT, fg_color=ACCENT_SOFT,
             corner_radius=6, height=24, padx=8, font=ctk.CTkFont(size=11))
@@ -348,6 +351,8 @@ class SetupPanel(ctk.CTkFrame):
             self.prompt_reset_btn.pack_forget()
 
     def open_prompts_file(self):
+        if self._external_locked:
+            return
         target = user_prompts_path()
         try:
             if not target.is_file():
@@ -368,6 +373,8 @@ class SetupPanel(ctk.CTkFrame):
             self.show(f'无法打开提示词文件：{exc}', is_error=True)
 
     def reset_prompts_file(self):
+        if self._external_locked:
+            return
         target = user_prompts_path()
         try:
             if target.is_file():
@@ -502,7 +509,7 @@ class SetupPanel(ctk.CTkFrame):
 
     def render_models(self):
         curated_names = [name for name, _, _ in CURATED_MODELS]
-        names = list(dict.fromkeys((self.installed_models or []) + curated_names))
+        names = list(dict.fromkeys(curated_names + (self.installed_models or [])))
         selected = self.fields['model'].get().strip() if hasattr(self, 'fields') else ''
         if selected and selected not in names:
             names.append(selected)
@@ -559,13 +566,22 @@ class SetupPanel(ctk.CTkFrame):
         self.advanced_button.configure(text='高级参数  ▾' if self.advanced_open else '高级参数  ▸')
 
     def set_controls_enabled(self, enabled):
+        self._external_locked = not enabled
         state = 'normal' if enabled and not (self.worker and self.worker.is_alive()) else 'disabled'
         for control in self.controls:
             control.configure(state=state)
 
     def ensure_checked(self):
-        """Trigger a silent background service check if not yet checked."""
-        if self.service_connected is None and not (self.worker and self.worker.is_alive()):
+        """Trigger a silent background service check when disconnected or model unverified."""
+        if self._external_locked or (self.worker and self.worker.is_alive()):
+            return
+        selected = self.fields['model'].get().strip()
+        needs_mount = (
+            self.service_connected is not True
+            or not selected
+            or (self.installed_models is not None and selected not in self.installed_models)
+        )
+        if needs_mount:
             self.inspect(apply=True, silent=True)
 
     def refresh_models(self):
@@ -730,8 +746,9 @@ class SetupPanel(ctk.CTkFrame):
                             self.download_bar.set(ratio)
                             self.download_pct.configure(text=f"{int(round(ratio * 100))}%")
                     continue
+                control_state = 'disabled' if self._external_locked else 'normal'
                 for control in self.controls:
-                    control.configure(state='normal')
+                    control.configure(state=control_state)
                 self.cancel_btn.pack_forget()
                 self.progress_row.pack_forget()
                 self.pull = None

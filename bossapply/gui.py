@@ -715,9 +715,11 @@ class Desktop(ctk.CTk):
                                                border_width=1, border_color=BORDER,
                                                fg_color=WHITE, text_color=TEXT)
         self.expectations_box.pack(fill='x', padx=18, pady=(0, 10))
-        bind_textbox_scroll(self.expectations_box)
+        bind_textbox_scroll(self.expectations_box, require_focus=True)
         self.expectations_box._textbox.bind("<FocusIn>", self._on_expectations_focus_in)
         self.expectations_box._textbox.bind("<FocusOut>", self._on_expectations_focus_out)
+        self.expectations_box._textbox.bind("<Return>", self._on_expectations_return)
+        self.expectations_box._textbox.bind("<Shift-Return>", self._on_expectations_shift_return)
         self.expectations_box.bind("<KeyRelease>", lambda _e: self._schedule_autosave())
 
         ai_bottom = ctk.CTkFrame(self.ai_fields, fg_color='transparent')
@@ -958,18 +960,37 @@ class Desktop(ctk.CTk):
         self._schedule_autosave()
 
     def _on_expectations_focus_in(self, _event=None):
+        if self.expectations_box.cget('state') == 'disabled':
+            return
         if self._expectations_placeholder_active:
             self._expectations_placeholder_active = False
             self.expectations_box.delete('1.0', 'end')
             self.expectations_box.configure(text_color=TEXT)
 
     def _on_expectations_focus_out(self, _event=None):
+        if self.expectations_box.cget('state') == 'disabled':
+            return
         text = self.expectations_box.get('1.0', 'end-1c').strip()
         if not text:
             self._set_expectations_text('')
         self._schedule_autosave()
 
+    def _on_expectations_return(self, _event=None):
+        if self.expectations_box.cget('state') == 'disabled':
+            return "break"
+        self._blur_and_save()
+        return "break"
+
+    def _on_expectations_shift_return(self, _event=None):
+        if self.expectations_box.cget('state') == 'disabled':
+            return "break"
+        self.expectations_box._textbox.insert("insert", "\n")
+        return "break"
+
     def _set_expectations_text(self, text):
+        prev_state = self.expectations_box.cget('state')
+        if prev_state == 'disabled':
+            self.expectations_box.configure(state='normal')
         clean = (text or '').strip()
         self.expectations_box.delete('1.0', 'end')
         if clean:
@@ -980,6 +1001,8 @@ class Desktop(ctk.CTk):
             self._expectations_placeholder_active = True
             self.expectations_box.configure(text_color=MUTED)
             self.expectations_box.insert('1.0', EXPECTATIONS_PLACEHOLDER)
+        if prev_state == 'disabled':
+            self.expectations_box.configure(state='disabled')
 
     def _get_expectations_text(self):
         if self._expectations_placeholder_active:
@@ -1392,6 +1415,12 @@ class Desktop(ctk.CTk):
         for control in (self.device_menu, self.pair_btn, self.wifi_connect_btn, self.start_btn):
             control.configure(state=device_mode)
         self.mode_menu.configure(state=task_mode)
+        self.expectations_box.configure(state=task_mode)
+        self.list_screen_cb.configure(state=task_mode)
+        if task_busy:
+            self.fast_apply_cb.configure(state='disabled')
+        else:
+            self._sync_fast_apply_state()
         if self.setup_panel is not None:
             self.setup_panel.set_controls_enabled(not task_busy)
         self._model_label()
@@ -1945,6 +1974,8 @@ class Desktop(ctk.CTk):
                 progress_text += "，可继续分析" if analysis else "，可继续投递"
             if self._last_result == 'running' and state['result'] in ('complete', 'stopped', 'error'):
                 self._set_status("")
+                if self.setup_panel is not None and self.ai_enabled.get():
+                    self.setup_panel.ensure_checked()
         if progress_text != self._last_progress_label:
             self.progress_label.configure(text=progress_text)
             self._last_progress_label = progress_text

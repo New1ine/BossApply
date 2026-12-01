@@ -5,13 +5,24 @@ __pycache__/
 .venv/
 .env/
 
-# Local config and third-party ADB binaries
+# Local config, logs, overrides, and third-party ADB binaries
 config.json
+ai_prompts.json
+logs/
 delivery_stats.sqlite3
 delivery_stats.sqlite3-*
 analysis-records/
 setup-records/
 platform-tools/
+
+# Dev-only docs, tests, examples, and verification scripts (keep repo minimal)
+docs/
+tests/
+examples/
+scripts/verify_*.py
+scripts/analyze_job.py
+scripts/evaluate_jobs.py
+scripts/score_job.py
 
 # Portable local AI: retain the layout and launchers, never vendor model weights.
 local-ai/*
