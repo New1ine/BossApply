@@ -83,7 +83,7 @@ if "%REQUIRE_UI_PROBE%"=="1" (
         exit /b 1
     )
     if exist "dist\BossApply" rmdir /S /Q "dist\BossApply"
-    move /Y "%STAGING_DIR%\BossApply" "dist\BossApply" >nul
+    xcopy /E /I /Y /Q "%STAGING_DIR%\BossApply" "dist\BossApply" >nul
     if errorlevel 1 exit /b 1
     mkdir "dist\BossApply\local-ai\Ollama" 2>nul
     mkdir "dist\BossApply\local-ai\OllamaModels" 2>nul
@@ -92,7 +92,7 @@ if "%REQUIRE_UI_PROBE%"=="1" (
     copy /Y "local-ai\Ollama\Start-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
     copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
     if exist "dist\BossApply-Windows.zip" del /F /Q "dist\BossApply-Windows.zip"
-    powershell.exe -NoProfile -Command "Compress-Archive -Path 'dist\BossApply' -DestinationPath 'dist\BossApply-Windows.zip' -Force"
+    python.exe -I -c "import shutil; shutil.make_archive('dist/BossApply-Windows', 'zip', 'dist', 'BossApply')"
     if errorlevel 1 exit /b 1
     echo Build finished: dist\BossApply\ and dist\BossApply-Windows.zip
 ) else (
