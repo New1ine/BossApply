@@ -1,26 +1,25 @@
-"""Embedded AI model & service panel, plus backward-compatible SetupDialog wrapper.
-Workers do I/O; Tk only renders queued results.
+"""PySide6 embedded AI model & service panel, plus standalone SetupDialog wrapper.
+Workers do I/O; Qt main thread only renders queued results.
 """
 import copy
 import json
 import os
 from pathlib import Path
 import queue
-import re
 import sys
 import threading
-import tkinter as tk
-from tkinter import messagebox
 import uuid
 
-import customtkinter as ctk
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QProgressBar, QScrollArea, QVBoxLayout, QWidget,
+)
 
-from .catalog import candidate
 from .config import normalize_setup
 from .service import (
     ModelPull, available_model_names, delete_model, download_preview_by_name,
     inspect_service, model_config, service_scope, start_existing_local_service,
-    trial_job,
 )
 from ..analysis.contracts import AnalysisError
 from ..analysis.desktop import digest
@@ -29,16 +28,13 @@ from ..analysis.settings import normalize_analysis
 from ..app_log import log_error, log_info
 from ..diagnostics import Records
 from ..theme import (
-    ACCENT, ACCENT_SOFT, ACCENT_SOFT_HOVER, BG, BORDER, DANGER, FS_BODY,
-    FS_CAPTION, FS_INPUT, FS_TITLE, MUTED, NEUTRAL_BG, SUCCESS_SOFT,
-    SUCCESS_TEXT, SURFACE, TEXT, WHITE, card, danger_button, primary_button,
-    secondary_button,
+    DANGER, MUTED, SUCCESS_TEXT, StatusBadge, make_button, make_card, make_divider,
 )
 
 THINK_TO_LABEL = {False: '关闭', True: '开启', None: '模型默认'}
 LABEL_TO_THINK = {v: k for k, v in THINK_TO_LABEL.items()}
 
-# 4 curated tiers shown to everyday users; full model name is editable in Advanced.
+# 4 curated tiers shown in fixed order; other installed/custom models appear at the tail.
 CURATED_MODELS = (
     ('qwen3:1.7b-q4_K_M', '极速', '1.3 GB'),
     ('qwen3:4b-instruct-2507-q4_K_M', '均衡', '2.3 GB'),
@@ -69,6 +65,13 @@ def display_model_name(model_name):
     return name
 
 
+def _friendly_error(text: str) -> str:
+    msg = str(text or '')
+    if 'resolves to non-public 198.18.' in msg or 'redirect target not allowed' in msg:
+        return '下载被代理 TUN / Fake-IP 拦截，请关闭 TUN 模式或改用系统代理后重试'
+    return msg.splitlines()[0] if msg else ''
+
+
 def report_text(report):
     host = report['client_hardware']
     lines = [
@@ -80,7 +83,7 @@ def report_text(report):
     if not host.get('gpus'):
         lines.append('显卡及显存：未知')
     lines += [
-        f"目标服务：{'远程；硬件未知，本机数据不适用' if report['service_scope'] == 'remote' else '本机；尚未完成运行资源验证'}",
+        f"目标服务：{'远程；硬件未知，本机数据不适用' if report['service_scope'] == 'remote' else '本机'}",
         '服务状态：' + {
             'ready': '已连接，模型存在',
             'model_missing': '服务可连接，但缺少所选模型',
@@ -93,31 +96,16 @@ def report_text(report):
     if report.get('service'):
         lines.append('服务版本：' + report['service']['version'])
         lines.append('已有模型：' + ('、'.join(report['service']['available_models']) or '无'))
-    lines += report.get('warnings', []) + [report.get('error', ''), report.get('threshold_warning', '')]
+    lines += report.get('warnings', []) + [report.get('error', '')]
     return '\n'.join(filter(None, lines))
 
 
-def trial_text(report):
-    lines = [
-        f"试跑状态：{'完成结构校验与评分' if report['status'] == 'complete' else '失败'}",
-        f"实际分析耗时：{report['elapsed_s']:.3f} 秒（含请求和客户端校验）",
-        '服务端硬件：' + ('未知；没有使用本机硬件推断远程占用' if report['service_scope'] == 'remote' else '见已完成采样'),
-    ]
-    rows = report.get('resource_samples', [])
-    model = report['parameters']['model']
-    residency = [m.get('size_vram') for row in rows for m in (row.get('service_residency') or {}).get('models', [])
-                 if m.get('name') == model and type(m.get('size_vram')) is int]
-    lines.append('服务报告模型 GPU 驻留采样最大值：' + size(max(residency) if residency else None))
-    lines.extend([report.get('error', ''), report.get('resource_note', ''), '一次试跑不证明筛选质量，不校准阈值。'])
-    return '\n'.join(filter(None, lines))
+class SetupPanel(QWidget):
+    """Compact AI model & service settings card embedded in the Settings page."""
 
-
-class SetupPanel(ctk.CTkFrame):
-    """Compact AI model & service settings card embedded in the unified Settings page."""
-
-    def __init__(self, master, config, records_root, runtime, on_apply, *,
+    def __init__(self, parent, config, records_root, runtime, on_apply, *,
                  on_model_display_change=None, on_change=None, on_service_status=None):
-        super().__init__(master, fg_color="transparent")
+        super().__init__(parent)
         self.config = copy.deepcopy(config)
         self.runtime = runtime
         self.on_apply = on_apply
@@ -125,235 +113,266 @@ class SetupPanel(ctk.CTkFrame):
         self.on_change = on_change
         self.on_service_status = on_service_status
         self.records_root = Path(records_root) / uuid.uuid4().hex
-        self.events, self.stopped = queue.Queue(), threading.Event()
+        self.events: queue.Queue = queue.Queue()
+        self.stopped = threading.Event()
         self.worker = None
         self.pull = None
         self.closing = False
         self.report = None
         self.report_key = None
         self.trial_context = None
-        self.controls = []
-        self.installed_models = None
-        self.option_names = {}
-        self.service_connected = None  # None | True | False
+        self.controls: list[QWidget] = []
+        self.installed_models: list[str] | None = None
+        self.option_names: dict[str, str] = {}
+        self.service_connected: bool | None = None
         self._apply_when_ready = False
-        self._auto_inspect_id = None
-        self._suspend_traces = False
+        self._suspend_signals = False
         self._last_message = ''
         self._user_picked_model = False
         self._external_locked = False
 
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
         # --- Card: AI 模型 ---
-        model_card = card(self)
+        model_card = make_card(self)
+        outer.addWidget(model_card)
+        card_layout = QVBoxLayout(model_card)
+        card_layout.setContentsMargins(18, 14, 18, 14)
+        card_layout.setSpacing(10)
 
-        # Row 1: Title + Ollama service status + optional start button
-        top = ctk.CTkFrame(model_card, fg_color="transparent")
-        top.pack(fill="x", padx=18, pady=(14, 10))
-        ctk.CTkLabel(top, text="AI 模型", font=ctk.CTkFont(size=FS_TITLE, weight="bold"),
-                     text_color=TEXT).pack(side="left")
+        # Row 1: Title + Ollama service status + Start local button
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        title = QLabel("AI 模型")
+        title.setProperty("role", "title")
+        top.addWidget(title)
+        top.addStretch(1)
 
-        status_box = ctk.CTkFrame(top, fg_color="transparent")
-        status_box.pack(side="right")
-        self.start_local_btn = secondary_button(
-            status_box, text="启动服务", height=26, width=78, corner_radius=7,
-            font=ctk.CTkFont(size=FS_CAPTION), command=self.start_local)
+        self.service_dot = QLabel("●")
+        self.service_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        top.addWidget(self.service_dot)
+        self.service_status_label = QLabel("Ollama 未检测")
+        self.service_status_label.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+        top.addWidget(self.service_status_label)
+
+        self.start_local_btn = make_button("启动服务", "secondary", height=26, width=78, on_click=self.start_local)
+        self.start_local_btn.hide()
+        top.addWidget(self.start_local_btn)
         self.controls.append(self.start_local_btn)
-        self.service_dot = ctk.CTkLabel(status_box, text="●", font=ctk.CTkFont(size=11), text_color=MUTED)
-        self.service_dot.pack(side="left", padx=(0, 5))
-        self.service_status_label = ctk.CTkLabel(status_box, text="Ollama 未检测",
-                                                 font=ctk.CTkFont(size=FS_CAPTION), text_color=MUTED)
-        self.service_status_label.pack(side="left")
+        card_layout.addLayout(top)
 
-        # Keep search_query var for programmatic filtering/tests.
-        self.search_query = tk.StringVar(master=self)
-
-        # Row 2: Model dropdown + status badge + Download / Cancel button
-        model_row = ctk.CTkFrame(model_card, fg_color="transparent")
-        model_row.pack(fill="x", padx=18, pady=(0, 8))
-        self.model_menu = ctk.CTkOptionMenu(
-            model_row, values=['请选择模型'], command=self._select_model, height=34,
-            fg_color=SURFACE, button_color="#E6ECF5", button_hover_color="#D5DDEB",
-            text_color=TEXT, dropdown_fg_color=WHITE, dropdown_text_color=TEXT)
-        self.model_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        # Row 2: Model dropdown + status badge + Download / Uninstall / Cancel
+        model_row = QHBoxLayout()
+        model_row.setSpacing(8)
+        self.model_menu = QComboBox()
+        self.model_menu.setFixedHeight(34)
+        self.model_menu.currentTextChanged.connect(self._select_model)
+        model_row.addWidget(self.model_menu, 1)
         self.controls.append(self.model_menu)
 
-        self.install_badge = ctk.CTkLabel(
-            model_row, text="待检测", text_color=MUTED, fg_color=NEUTRAL_BG,
-            corner_radius=7, height=28, padx=10, font=ctk.CTkFont(size=FS_CAPTION))
-        self.install_badge.pack(side="left", padx=(0, 6))
+        self.install_badge = StatusBadge("待检测", "neutral")
+        self.install_badge.setFixedHeight(28)
+        model_row.addWidget(self.install_badge)
 
-        self.download_btn = primary_button(
-            model_row, text="下载", height=32, width=68, corner_radius=8, command=self.download)
+        self.download_btn = make_button("下载", "primary", height=32, width=68, on_click=self.download)
+        self.download_btn.hide()
+        model_row.addWidget(self.download_btn)
         self.controls.append(self.download_btn)
 
-        self.delete_btn = danger_button(
-            model_row, text="卸载", height=32, width=68, corner_radius=8, command=self.uninstall_model)
+        self.delete_btn = make_button("卸载", "danger", height=32, width=68, on_click=self.uninstall_model)
+        self.delete_btn.hide()
+        model_row.addWidget(self.delete_btn)
         self.controls.append(self.delete_btn)
 
-        self.cancel_btn = danger_button(
-            model_row, text="取消", height=32, width=68, corner_radius=8, command=self.cancel)
+        self.cancel_btn = make_button("取消", "danger", height=32, width=68, on_click=self.cancel)
+        self.cancel_btn.hide()
+        model_row.addWidget(self.cancel_btn)
+        card_layout.addLayout(model_row)
 
-        # Download progress bar (shown only during download)
-        self.progress_row = ctk.CTkFrame(model_card, fg_color="transparent")
-        self.download_bar = ctk.CTkProgressBar(self.progress_row, height=7, progress_color=ACCENT, fg_color="#DDE5F2")
-        self.download_bar.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        self.download_bar.set(0)
-        self.download_pct = ctk.CTkLabel(self.progress_row, text="0%", width=44, anchor="e",
-                                         text_color=MUTED, font=ctk.CTkFont(size=FS_CAPTION))
-        self.download_pct.pack(side="right")
+        # Download progress row (hidden unless downloading)
+        self.progress_row = QWidget()
+        prog_layout = QHBoxLayout(self.progress_row)
+        prog_layout.setContentsMargins(0, 0, 0, 0)
+        prog_layout.setSpacing(8)
+        self.download_bar = QProgressBar()
+        self.download_bar.setRange(0, 100)
+        self.download_bar.setValue(0)
+        self.download_bar.setTextVisible(False)
+        prog_layout.addWidget(self.download_bar, 1)
+        self.download_pct = QLabel("0%")
+        self.download_pct.setFixedWidth(40)
+        self.download_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.download_pct.setProperty("role", "muted")
+        prog_layout.addWidget(self.download_pct)
+        self.progress_row.hide()
+        card_layout.addWidget(self.progress_row)
 
-        # Single-line error feedback (shown only on error)
-        self.error_label = ctk.CTkLabel(model_card, text="", text_color=DANGER,
-                                        font=ctk.CTkFont(size=FS_CAPTION), anchor="w")
+        # Single-line red error label (hidden unless error)
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
+        card_layout.addWidget(self.error_label)
 
-        # Row 3: Prompt customization entry + Advanced toggle
-        footer_row = ctk.CTkFrame(model_card, fg_color="transparent")
-        footer_row.pack(fill="x", padx=18, pady=(2, 12))
-        self.prompt_btn = secondary_button(
-            footer_row, text="编辑提示词", height=28, width=88, corner_radius=7,
-            font=ctk.CTkFont(size=FS_CAPTION), command=self.open_prompts_file)
-        self.prompt_btn.pack(side="left", padx=(0, 6))
+        # Row 3: Prompt customization + Advanced toggle
+        footer = QHBoxLayout()
+        footer.setSpacing(8)
+        self.prompt_btn = make_button("编辑提示词", "secondary", height=28, width=88, on_click=self.open_prompts_file)
+        footer.addWidget(self.prompt_btn)
         self.controls.append(self.prompt_btn)
-        self.prompt_reset_btn = ctk.CTkButton(
-            footer_row, text="恢复默认", height=28, width=72, corner_radius=7,
-            fg_color=NEUTRAL_BG, hover_color="#E1E6EF", text_color=MUTED,
-            font=ctk.CTkFont(size=FS_CAPTION), command=self.reset_prompts_file)
+
+        self.prompt_badge = StatusBadge("已自定义", "accent")
+        self.prompt_badge.setFixedHeight(24)
+        self.prompt_badge.hide()
+        footer.addWidget(self.prompt_badge)
+
+        self.prompt_reset_btn = make_button("恢复默认", "neutral", height=28, width=74, on_click=self.reset_prompts_file)
+        self.prompt_reset_btn.hide()
+        footer.addWidget(self.prompt_reset_btn)
         self.controls.append(self.prompt_reset_btn)
-        self.prompt_badge = ctk.CTkLabel(
-            footer_row, text="已自定义", text_color=ACCENT, fg_color=ACCENT_SOFT,
-            corner_radius=6, height=24, padx=8, font=ctk.CTkFont(size=11))
+
+        footer.addStretch(1)
+        self.advanced_open = False
+        self.advanced_button = make_button("高级参数  ▸", "ghost", height=28, on_click=self.toggle_advanced)
+        footer.addWidget(self.advanced_button)
+        card_layout.addLayout(footer)
         self._refresh_prompt_badge()
 
-        self.advanced_open = False
-        self.advanced_button = ctk.CTkButton(
-            footer_row, text="高级参数  ▸", height=28, width=96, anchor="e",
-            fg_color="transparent", hover_color="#EBF0F9", text_color=MUTED,
-            font=ctk.CTkFont(size=FS_CAPTION, weight="bold"), command=self.toggle_advanced)
-        self.advanced_button.pack(side="right")
-
         # --- Collapsible Advanced Parameters ---
-        self.advanced = ctk.CTkFrame(model_card, fg_color="transparent")
-        self.fields = {
-            key: tk.StringVar(
-                master=self,
-                value=str(config['setup'][key] if key == 'estimated_concurrency' else config['analysis'][key]),
-            )
-            for key in ('base_url', 'model', 'num_ctx', 'num_predict', 'timeout', 'check_limit', 'estimated_concurrency')
-        }
-        self.think = tk.StringVar(master=self, value=THINK_TO_LABEL[config['analysis']['think']])
-        self.location = tk.StringVar(master=self, value='远程' if service_scope(
-            config['analysis']['base_url'], config['setup']['service_location']) == 'remote' else '本机')
-        self.override = tk.BooleanVar(master=self, value=config['setup']['manual_override'])
+        self.advanced = QWidget()
+        adv_layout = QVBoxLayout(self.advanced)
+        adv_layout.setContentsMargins(0, 4, 0, 0)
+        adv_layout.setSpacing(8)
+        adv_layout.addWidget(make_divider())
 
-        ctk.CTkFrame(self.advanced, fg_color=BORDER, height=1, corner_radius=0).pack(fill="x", pady=(0, 10))
+        self.fields: dict[str, QLineEdit] = {}
+        self._check_limit_value = str(config['analysis']['check_limit'])
 
         for key, label, placeholder in (
             ('model', '模型名', '如 qwen2.5:7b-instruct-q4_K_M'),
             ('base_url', '服务地址', 'http://127.0.0.1:11434'),
         ):
-            row = ctk.CTkFrame(self.advanced, fg_color="transparent")
-            row.pack(fill="x", pady=3)
-            ctk.CTkLabel(row, text=label, width=92, anchor="w", text_color=MUTED,
-                         font=ctk.CTkFont(size=FS_CAPTION)).pack(side="left")
-            entry = ctk.CTkEntry(row, textvariable=self.fields[key], height=30,
-                                 border_color=BORDER, fg_color=WHITE, text_color=TEXT,
-                                 placeholder_text=placeholder)
-            entry.pack(side="left", fill="x", expand=True)
-            entry.bind('<Return>', lambda _e: (self.winfo_toplevel().focus_set(), self._notify_change()))
-            self.controls.append(entry)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            lbl = QLabel(label)
+            lbl.setFixedWidth(84)
+            lbl.setProperty("role", "muted")
+            row.addWidget(lbl)
+            edit = QLineEdit(str(config['analysis'][key]))
+            edit.setPlaceholderText(placeholder)
+            edit.setFixedHeight(30)
+            row.addWidget(edit, 1)
+            adv_layout.addLayout(row)
+            self.fields[key] = edit
+            self.controls.append(edit)
 
-        # Compact 2-column numeric parameters
-        grid = ctk.CTkFrame(self.advanced, fg_color="transparent")
-        grid.pack(fill="x", pady=(4, 4))
-        grid.grid_columnconfigure((0, 1), weight=1, uniform="adv")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(6)
         for idx, (key, label) in enumerate((
             ('timeout', '超时（秒）'), ('num_ctx', '上下文长度'),
             ('num_predict', '最大输出'), ('estimated_concurrency', '并发数'),
         )):
-            cell = ctk.CTkFrame(grid, fg_color="transparent")
-            cell.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=(0, 12 if idx % 2 == 0 else 0), pady=3)
-            ctk.CTkLabel(cell, text=label, width=92, anchor="w", text_color=MUTED,
-                         font=ctk.CTkFont(size=FS_CAPTION)).pack(side="left")
-            entry = ctk.CTkEntry(cell, textvariable=self.fields[key], height=30,
-                                 border_color=BORDER, fg_color=WHITE, text_color=TEXT)
-            entry.pack(side="left", fill="x", expand=True)
-            entry.bind('<Return>', lambda _e: (self.winfo_toplevel().focus_set(), self._notify_change()))
-            self.controls.append(entry)
+            raw = config['setup'][key] if key == 'estimated_concurrency' else config['analysis'][key]
+            cell = QHBoxLayout()
+            cell.setSpacing(8)
+            lbl = QLabel(label)
+            lbl.setFixedWidth(84)
+            lbl.setProperty("role", "muted")
+            cell.addWidget(lbl)
+            edit = QLineEdit(str(raw))
+            edit.setFixedHeight(30)
+            cell.addWidget(edit, 1)
+            grid.addLayout(cell, idx // 2, idx % 2)
+            self.fields[key] = edit
+            self.controls.append(edit)
+        adv_layout.addLayout(grid)
 
-        opt_row = ctk.CTkFrame(self.advanced, fg_color="transparent")
-        opt_row.pack(fill="x", pady=(4, 2))
-        ctk.CTkLabel(opt_row, text="服务位置", width=62, anchor="w", text_color=MUTED,
-                     font=ctk.CTkFont(size=FS_CAPTION)).pack(side="left")
-        loc_menu = ctk.CTkOptionMenu(opt_row, variable=self.location, values=['本机', '远程'], width=86, height=30,
-                                     fg_color=SURFACE, button_color="#E6ECF5", button_hover_color="#D5DDEB",
-                                     text_color=TEXT, dropdown_fg_color=WHITE, dropdown_text_color=TEXT)
-        loc_menu.pack(side="left", padx=(0, 14))
-        self.controls.append(loc_menu)
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
+        loc_lbl = QLabel("服务位置")
+        loc_lbl.setProperty("role", "muted")
+        opt_row.addWidget(loc_lbl)
+        self.location = QComboBox()
+        self.location.addItems(['本机', '远程'])
+        self.location.setFixedSize(84, 30)
+        self.location.setCurrentText('远程' if service_scope(
+            config['analysis']['base_url'], config['setup']['service_location']) == 'remote' else '本机')
+        opt_row.addWidget(self.location)
+        self.controls.append(self.location)
 
-        ctk.CTkLabel(opt_row, text="思考模式", width=62, anchor="w", text_color=MUTED,
-                     font=ctk.CTkFont(size=FS_CAPTION)).pack(side="left")
-        think_menu = ctk.CTkOptionMenu(opt_row, variable=self.think, values=['关闭', '开启', '模型默认'],
-                                       width=98, height=30, fg_color=SURFACE, button_color="#E6ECF5",
-                                       button_hover_color="#D5DDEB", text_color=TEXT,
-                                       dropdown_fg_color=WHITE, dropdown_text_color=TEXT)
-        think_menu.pack(side="left", padx=(0, 14))
-        self.controls.append(think_menu)
+        think_lbl = QLabel("思考模式")
+        think_lbl.setProperty("role", "muted")
+        opt_row.addWidget(think_lbl)
+        self.think = QComboBox()
+        self.think.addItems(['关闭', '开启', '模型默认'])
+        self.think.setFixedSize(96, 30)
+        self.think.setCurrentText(THINK_TO_LABEL[config['analysis']['think']])
+        opt_row.addWidget(self.think)
+        self.controls.append(self.think)
 
-        override_cb = ctk.CTkCheckBox(opt_row, text="资源不足仍运行", variable=self.override,
-                                      text_color=TEXT, checkbox_width=18, checkbox_height=18,
-                                      fg_color=ACCENT, font=ctk.CTkFont(size=FS_CAPTION))
-        override_cb.pack(side="left")
-        self.controls.append(override_cb)
+        self.override = QCheckBox("资源不足仍运行")
+        self.override.setChecked(bool(config['setup']['manual_override']))
+        opt_row.addWidget(self.override)
+        self.controls.append(self.override)
+        opt_row.addStretch(1)
+        adv_layout.addLayout(opt_row)
 
-        self.search_query.trace_add('write', lambda *_: self.render_models())
-        self._service_address = self.fields['base_url'].get().strip()
-        self._model_name = self.fields['model'].get().strip()
-        self.fields['base_url'].trace_add('write', self._service_changed)
-        self.fields['model'].trace_add('write', self._model_changed)
-        for key in ('num_ctx', 'num_predict', 'timeout', 'estimated_concurrency'):
-            self.fields[key].trace_add('write', self._param_changed)
-        self.think.trace_add('write', self._param_changed)
-        self.location.trace_add('write', self._param_changed)
-        self.override.trace_add('write', self._param_changed)
+        self.advanced.hide()
+        card_layout.addWidget(self.advanced)
+
+        # Wire signals
+        self._service_address = self.fields['base_url'].text().strip()
+        self._model_name = self.fields['model'].text().strip()
+        self.fields['base_url'].textChanged.connect(self._service_changed)
+        self.fields['model'].textChanged.connect(self._model_changed)
+        for key in ('timeout', 'num_ctx', 'num_predict', 'estimated_concurrency'):
+            self.fields[key].textChanged.connect(self._param_changed)
+        self.location.currentTextChanged.connect(self._param_changed)
+        self.think.currentTextChanged.connect(self._param_changed)
+        self.override.toggled.connect(self._param_changed)
+
+        self._auto_inspect_timer = QTimer(self)
+        self._auto_inspect_timer.setSingleShot(True)
+        self._auto_inspect_timer.timeout.connect(self._run_auto_inspect)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self.poll)
+        self._poll_timer.start(80)
+
         self.render_models()
         self._update_install_badge()
-        self._poll_id = self.after(80, self.poll)
+
+    def model_text(self) -> str:
+        return self.fields['model'].text().strip()
 
     def _notify_change(self, *_):
-        if not self._suspend_traces and self.on_change is not None:
+        if not self._suspend_signals and self.on_change is not None:
             self.on_change()
 
     def _param_changed(self, *_):
-        if self._suspend_traces:
+        if self._suspend_signals:
             return
         self._notify_change()
         self._schedule_auto_inspect()
 
     def _schedule_auto_inspect(self):
-        if self.closing or self._suspend_traces:
+        if self.closing or self._suspend_signals:
             return
-        if self._auto_inspect_id is not None:
-            try:
-                self.after_cancel(self._auto_inspect_id)
-            except tk.TclError:
-                pass
-        self._auto_inspect_id = self.after(800, self._run_auto_inspect)
+        self._auto_inspect_timer.start(800)
 
     def _run_auto_inspect(self):
-        self._auto_inspect_id = None
-        if self.closing or (self.worker and self.worker.is_alive()):
+        if self.closing or self._external_locked or (self.worker and self.worker.is_alive()):
             return
         if self.service_connected is not None:
             self.inspect(apply=True, silent=True)
 
     def _refresh_prompt_badge(self):
         custom = user_prompts_path().is_file()
-        if custom:
-            self.prompt_badge.pack(side="left", padx=(0, 6))
-            self.prompt_reset_btn.pack(side="left")
-        else:
-            self.prompt_badge.pack_forget()
-            self.prompt_reset_btn.pack_forget()
+        self.prompt_badge.setVisible(custom)
+        self.prompt_reset_btn.setVisible(custom)
 
     def open_prompts_file(self):
         if self._external_locked:
@@ -373,7 +392,7 @@ class SetupPanel(ctk.CTkFrame):
             if sys.platform == 'win32':
                 os.startfile(str(target))
             else:
-                messagebox.showinfo('提示词文件', str(target), parent=self.winfo_toplevel())
+                QMessageBox.information(self.window(), '提示词文件', str(target))
         except OSError as exc:
             self.show(f'无法打开提示词文件：{exc}', is_error=True)
 
@@ -390,102 +409,97 @@ class SetupPanel(ctk.CTkFrame):
             self.show(f'恢复默认失败：{exc}', is_error=True)
 
     def sync_config(self, config):
-        """Sync non-destructive config changes (e.g. expectations/threshold) from main Desktop."""
         self.config = copy.deepcopy(config)
 
     def export_settings(self, cfg):
-        """Write current panel analysis/setup values into cfg dict (single source of truth)."""
-        for key in ('base_url', 'model', 'check_limit', 'timeout', 'num_ctx', 'num_predict'):
-            cfg['analysis'][key] = self.fields[key].get().strip()
-        cfg['analysis']['think'] = LABEL_TO_THINK[self.think.get()]
-        cfg['setup']['service_location'] = 'local' if self.location.get() == '本机' else 'remote'
-        cfg['setup']['manual_override'] = bool(self.override.get())
-        raw_concurrency = self.fields['estimated_concurrency'].get().strip()
+        for key in ('base_url', 'model', 'timeout', 'num_ctx', 'num_predict'):
+            cfg['analysis'][key] = self.fields[key].text().strip()
+        cfg['analysis']['check_limit'] = self._check_limit_value
+        cfg['analysis']['think'] = LABEL_TO_THINK[self.think.currentText()]
+        cfg['setup']['service_location'] = 'local' if self.location.currentText() == '本机' else 'remote'
+        cfg['setup']['manual_override'] = bool(self.override.isChecked())
+        raw_concurrency = self.fields['estimated_concurrency'].text().strip()
         try:
             cfg['setup']['estimated_concurrency'] = int(raw_concurrency)
         except ValueError as exc:
             raise ValueError('并发数必须是整数') from exc
 
     def load_settings(self, cfg):
-        """Load analysis/setup fields from normalized cfg without firing stale alerts."""
-        self._suspend_traces = True
+        self._suspend_signals = True
         try:
             self.config = copy.deepcopy(cfg)
-            for key in ('base_url', 'model', 'check_limit', 'timeout', 'num_ctx', 'num_predict'):
-                self.fields[key].set(str(cfg['analysis'][key]))
-            self.fields['estimated_concurrency'].set(str(cfg['setup']['estimated_concurrency']))
-            self.think.set(THINK_TO_LABEL[cfg['analysis']['think']])
-            self.location.set('远程' if service_scope(
+            for key in ('base_url', 'model', 'timeout', 'num_ctx', 'num_predict'):
+                self.fields[key].setText(str(cfg['analysis'][key]))
+            self._check_limit_value = str(cfg['analysis']['check_limit'])
+            self.fields['estimated_concurrency'].setText(str(cfg['setup']['estimated_concurrency']))
+            self.think.setCurrentText(THINK_TO_LABEL[cfg['analysis']['think']])
+            self.location.setCurrentText('远程' if service_scope(
                 cfg['analysis']['base_url'], cfg['setup']['service_location']) == 'remote' else '本机')
-            self.override.set(bool(cfg['setup']['manual_override']))
-            self._service_address = self.fields['base_url'].get().strip()
-            self._model_name = self.fields['model'].get().strip()
+            self.override.setChecked(bool(cfg['setup']['manual_override']))
+            self._service_address = self.fields['base_url'].text().strip()
+            self._model_name = self.fields['model'].text().strip()
         finally:
-            self._suspend_traces = False
+            self._suspend_signals = False
         self.render_models()
         self._update_install_badge()
 
     def _clear_error(self):
-        self.error_label.configure(text="")
-        self.error_label.pack_forget()
+        self.error_label.setText("")
+        self.error_label.hide()
 
     def show(self, text, detail=None, *, is_error=False):
         self._last_message = text
         if is_error:
             log_error("%s", detail or text)
-            first_line = str(text).splitlines()[0] if text else ''
-            self.error_label.configure(text=first_line)
-            self.error_label.pack(fill="x", padx=18, pady=(0, 6))
+            self.error_label.setText(_friendly_error(text))
+            self.error_label.show()
         else:
             log_info("%s", detail or text)
             self._clear_error()
 
     def _update_service_indicator(self):
         if self.service_connected is True:
-            self.service_dot.configure(text_color=SUCCESS_TEXT)
-            self.service_status_label.configure(text="Ollama 已连接", text_color=SUCCESS_TEXT)
-            self.start_local_btn.pack_forget()
+            self.service_dot.setStyleSheet(f"color: {SUCCESS_TEXT}; font-size: 11px;")
+            self.service_status_label.setText("Ollama 已连接")
+            self.service_status_label.setStyleSheet(f"color: {SUCCESS_TEXT}; font-size: 12px;")
+            self.start_local_btn.hide()
         elif self.service_connected is False:
-            self.service_dot.configure(text_color=DANGER)
-            self.service_status_label.configure(text="Ollama 未连接", text_color=DANGER)
-            if self.location.get() == '本机':
-                self.start_local_btn.pack(side="right", padx=(8, 0))
-            else:
-                self.start_local_btn.pack_forget()
+            self.service_dot.setStyleSheet(f"color: {DANGER}; font-size: 11px;")
+            self.service_status_label.setText("Ollama 未连接")
+            self.service_status_label.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+            self.start_local_btn.setVisible(self.location.currentText() == '本机')
         else:
-            self.service_dot.configure(text_color=MUTED)
-            self.service_status_label.configure(text="Ollama 未检测", text_color=MUTED)
-            self.start_local_btn.pack_forget()
+            self.service_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            self.service_status_label.setText("Ollama 未检测")
+            self.service_status_label.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+            self.start_local_btn.hide()
         if self.on_service_status is not None:
             self.on_service_status(self.service_connected, self.installed_models)
 
     def _update_install_badge(self):
-        selected = self.fields['model'].get().strip()
+        selected = self.model_text()
         busy = bool(self.worker and self.worker.is_alive())
         if not selected:
-            self.install_badge.configure(text="未选择", text_color=MUTED, fg_color=NEUTRAL_BG)
-            self.download_btn.pack_forget()
-            self.delete_btn.pack_forget()
+            self.install_badge.set_badge("未选择", "neutral")
+            self.download_btn.hide()
+            self.delete_btn.hide()
             return
         if self.installed_models is None:
-            self.install_badge.configure(text="待检测", text_color=MUTED, fg_color=NEUTRAL_BG)
-            self.delete_btn.pack_forget()
-            if not busy:
-                self.download_btn.pack(side="left")
+            self.install_badge.set_badge("待检测", "neutral")
+            self.delete_btn.hide()
+            self.download_btn.setVisible(not busy)
             return
         installed = selected in self.installed_models or any(
             m == selected or m == f"{selected}:latest" for m in self.installed_models
         )
         if installed:
-            self.install_badge.configure(text="已安装", text_color=SUCCESS_TEXT, fg_color=SUCCESS_SOFT)
-            self.download_btn.pack_forget()
-            if not busy:
-                self.delete_btn.pack(side="left")
+            self.install_badge.set_badge("已安装", "success")
+            self.download_btn.hide()
+            self.delete_btn.setVisible(not busy)
         else:
-            self.install_badge.configure(text="未安装", text_color=MUTED, fg_color=NEUTRAL_BG)
-            self.delete_btn.pack_forget()
-            if not busy:
-                self.download_btn.pack(side="left")
+            self.install_badge.set_badge("未安装", "neutral")
+            self.delete_btn.hide()
+            self.download_btn.setVisible(not busy)
 
     def current(self):
         cfg = copy.deepcopy(self.config)
@@ -499,9 +513,9 @@ class SetupPanel(ctk.CTkFrame):
         return cfg
 
     def _service_changed(self, *_):
-        if self._suspend_traces:
+        if self._suspend_signals:
             return
-        address = self.fields['base_url'].get().strip()
+        address = self.fields['base_url'].text().strip()
         if address == self._service_address:
             return
         self._service_address = address
@@ -520,11 +534,9 @@ class SetupPanel(ctk.CTkFrame):
     def render_models(self):
         curated_names = [name for name, _, _ in CURATED_MODELS]
         names = list(dict.fromkeys(curated_names + (self.installed_models or [])))
-        selected = self.fields['model'].get().strip() if hasattr(self, 'fields') else ''
+        selected = self.model_text()
         if selected and selected not in names:
             names.append(selected)
-        query = self.search_query.get().strip().casefold()
-        size_query = re.compile(r'(?<![\d.])' + re.escape(query) + r'(?![\d.])') if re.fullmatch(r'\d+(?:\.\d+)?b', query) else None
         self.option_names = {}
         for name in names:
             if name in CURATED_BY_NAME:
@@ -533,14 +545,19 @@ class SetupPanel(ctk.CTkFrame):
                 label = f"{tier} · {base} · {size_str}"
             else:
                 label = name
-            searchable = (label + ' ' + name).casefold()
-            if query and not (size_query.search(searchable) if size_query else query in searchable):
-                continue
             self.option_names[label] = name
         labels = list(self.option_names)
-        self.model_menu.configure(values=labels or ['没有匹配的模型'])
         chosen = next((label for label, name in self.option_names.items() if name == selected), None)
-        self.model_menu.set(chosen or '请选择模型' if labels else '没有匹配的模型')
+        self.model_menu.blockSignals(True)
+        try:
+            self.model_menu.clear()
+            self.model_menu.addItems(labels or ['请选择模型'])
+            if chosen:
+                self.model_menu.setCurrentText(chosen)
+            else:
+                self.model_menu.setCurrentIndex(0)
+        finally:
+            self.model_menu.blockSignals(False)
 
     def _select_model(self, label):
         name = self.option_names.get(label)
@@ -549,12 +566,12 @@ class SetupPanel(ctk.CTkFrame):
             self.choose(name)
 
     def choose(self, name):
-        self.fields['model'].set(name)
+        self.fields['model'].setText(name)
 
     def _model_changed(self, *_):
-        if self._suspend_traces:
+        if self._suspend_signals:
             return
-        name = self.fields['model'].get().strip()
+        name = self.model_text()
         if name != self._model_name:
             self._model_name = name
             self.report = self.report_key = self.trial_context = None
@@ -569,29 +586,25 @@ class SetupPanel(ctk.CTkFrame):
 
     def toggle_advanced(self):
         self.advanced_open = not self.advanced_open
-        if self.advanced_open:
-            self.advanced.pack(fill='x', padx=18, pady=(0, 14))
-        else:
-            self.advanced.pack_forget()
-        self.advanced_button.configure(text='高级参数  ▾' if self.advanced_open else '高级参数  ▸')
+        self.advanced.setVisible(self.advanced_open)
+        self.advanced_button.setText('高级参数  ▾' if self.advanced_open else '高级参数  ▸')
 
-    def set_controls_enabled(self, enabled):
+    def set_controls_enabled(self, enabled: bool):
         self._external_locked = not enabled
-        state = 'normal' if enabled and not (self.worker and self.worker.is_alive()) else 'disabled'
+        active = enabled and not (self.worker and self.worker.is_alive())
         for control in self.controls:
-            control.configure(state=state)
+            control.setEnabled(active)
 
     def ensure_checked(self):
-        """Trigger a silent background service check when disconnected or model unverified."""
         if self._external_locked or (self.worker and self.worker.is_alive()):
             return
-        selected = self.fields['model'].get().strip()
-        needs_mount = (
+        selected = self.model_text()
+        needs_check = (
             self.service_connected is not True
             or not selected
             or (self.installed_models is not None and selected not in self.installed_models)
         )
-        if needs_mount:
+        if needs_check:
             self.inspect(apply=True, silent=True)
 
     def refresh_models(self):
@@ -608,9 +621,6 @@ class SetupPanel(ctk.CTkFrame):
         except ValueError as exc:
             self.show(str(exc), is_error=True)
 
-    def use_selected(self):
-        self.inspect(apply=True)
-
     def launch(self, kind, function, cfg, *, silent=False):
         if self.worker and self.worker.is_alive():
             return
@@ -624,18 +634,18 @@ class SetupPanel(ctk.CTkFrame):
         self.report = None
         self.report_key = None
         for control in self.controls:
-            control.configure(state='disabled')
+            control.setEnabled(False)
         if kind == 'download':
-            self.download_btn.pack_forget()
-            self.delete_btn.pack_forget()
-            self.cancel_btn.pack(side='left')
-            self.download_bar.set(0)
-            self.download_pct.configure(text='0%')
-            self.progress_row.pack(fill='x', padx=18, pady=(0, 8))
+            self.download_btn.hide()
+            self.delete_btn.hide()
+            self.cancel_btn.show()
+            self.download_bar.setValue(0)
+            self.download_pct.setText('0%')
+            self.progress_row.show()
         elif not silent:
-            self.download_btn.pack_forget()
-            self.delete_btn.pack_forget()
-            self.cancel_btn.pack(side='left')
+            self.download_btn.hide()
+            self.delete_btn.hide()
+            self.cancel_btn.show()
         if not silent:
             self._clear_error()
         key = readiness_key(cfg)
@@ -679,7 +689,7 @@ class SetupPanel(ctk.CTkFrame):
             return
         size_line = size(preview['bytes']) if preview.get('bytes') else '未知（自定义模型，未经验证）'
         text = f"模型：{preview['model']}\n大小：{size_line}\n目标：{preview['service']}\n\n确认开始下载？"
-        if not messagebox.askyesno('下载模型', text, parent=self.winfo_toplevel()):
+        if QMessageBox.question(self.window(), '下载模型', text) != QMessageBox.Yes:
             return
 
         def download_task(records):
@@ -706,10 +716,10 @@ class SetupPanel(ctk.CTkFrame):
         model = cfg['analysis']['model']
         if not model:
             return
-        if not messagebox.askyesno(
-            '卸载模型', f'确定从 Ollama 卸载模型 {model}？\n\n卸载后如需再次使用需重新下载。',
-            parent=self.winfo_toplevel(),
-        ):
+        if QMessageBox.question(
+            self.window(), '卸载模型',
+            f'确定从 Ollama 卸载模型 {model}？\n\n卸载后如需再次使用需重新下载。',
+        ) != QMessageBox.Yes:
             return
         self.launch('delete', lambda records: delete_model(cfg), cfg)
 
@@ -722,8 +732,7 @@ class SetupPanel(ctk.CTkFrame):
             if self.trial_context:
                 cfg['setup']['last_trial_context'] = self.trial_context
             self.on_apply(cfg, self.report_key)
-            if self.winfo_exists():
-                self.show('模型已就绪', detail=report_text(self.report))
+            self.show('模型已就绪', detail=report_text(self.report))
         except (OSError, ValueError) as exc:
             self.show(str(exc), is_error=True)
 
@@ -736,34 +745,27 @@ class SetupPanel(ctk.CTkFrame):
     def shutdown(self):
         self.closing = True
         self.cancel()
-        for timer_attr in ('_poll_id', '_auto_inspect_id'):
-            token = getattr(self, timer_attr, None)
-            if token is not None:
-                try:
-                    self.after_cancel(token)
-                except tk.TclError:
-                    pass
-                setattr(self, timer_attr, None)
+        self._auto_inspect_timer.stop()
+        self._poll_timer.stop()
 
     def _auto_mount_installed_model(self, installed):
-        """If no history model is set (or saved one is missing) and user hasn't picked one, mount first installed."""
         if not installed or self._user_picked_model:
             return
-        current = self.fields['model'].get().strip()
+        current = self.model_text()
         if not current or current not in installed:
-            self._suspend_traces = True
+            self._suspend_signals = True
             try:
-                self.fields['model'].set(installed[0])
+                self.fields['model'].setText(installed[0])
                 self._model_name = installed[0]
             finally:
-                self._suspend_traces = False
+                self._suspend_signals = False
             self.render_models()
             if self.on_model_display_change is not None:
                 self.on_model_display_change()
             self._notify_change()
 
     def poll(self):
-        if not self.winfo_exists():
+        if self.closing:
             return
         try:
             while True:
@@ -773,15 +775,15 @@ class SetupPanel(ctk.CTkFrame):
                         completed = value.get('completed')
                         total = value.get('total')
                         if isinstance(completed, int) and isinstance(total, int) and total > 0:
-                            ratio = max(0.0, min(1.0, completed / total))
-                            self.download_bar.set(ratio)
-                            self.download_pct.configure(text=f"{int(round(ratio * 100))}%")
+                            pct = max(0, min(100, int(round(completed / total * 100))))
+                            self.download_bar.setValue(pct)
+                            self.download_pct.setText(f"{pct}%")
                     continue
-                control_state = 'disabled' if self._external_locked else 'normal'
+                active = not self._external_locked
                 for control in self.controls:
-                    control.configure(state=control_state)
-                self.cancel_btn.pack_forget()
-                self.progress_row.pack_forget()
+                    control.setEnabled(active)
+                self.cancel_btn.hide()
+                self.progress_row.hide()
                 self.pull = None
                 try:
                     current_key = readiness_key(self.current())
@@ -815,9 +817,6 @@ class SetupPanel(ctk.CTkFrame):
                     self._update_service_indicator()
                     self._update_install_badge()
                     self.show('已连接 Ollama 服务')
-                elif kind == 'trial':
-                    self.show('试跑完成', detail=trial_text(value))
-                    self.trial_context = value.get('trial_context')
                 else:
                     self.report, self.report_key = value, key
                     svc = value.get('service') or {}
@@ -837,69 +836,32 @@ class SetupPanel(ctk.CTkFrame):
                     if self._apply_when_ready and value.get('ready'):
                         self._apply_when_ready = False
                         self.apply()
-                        if not self.winfo_exists():
-                            return
                 if self.on_model_display_change is not None:
                     self.on_model_display_change()
         except queue.Empty:
             pass
-        if not self.closing and self.winfo_exists():
-            self._poll_id = self.after(80, self.poll)
 
 
-class SetupDialog(ctk.CTkToplevel):
-    """Standalone modal wrapper around SetupPanel (kept for backward compatibility)."""
+class SetupDialog(QDialog):
+    """Standalone modal wrapper around SetupPanel."""
 
-    def __init__(self, master, config, records_root, runtime, on_apply):
-        super().__init__(master, fg_color=BG)
-        self.title('AI 模型设置')
-        self.geometry('760x520')
-        self._closing = False
-        self.protocol('WM_DELETE_WINDOW', self.close)
-        scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        scroll.pack(fill='both', expand=True, padx=16, pady=12)
+    def __init__(self, parent, config, records_root, runtime, on_apply):
+        super().__init__(parent)
+        self.setWindowTitle('AI 模型设置')
+        self.resize(740, 460)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        layout.addWidget(scroll)
 
         def apply_and_close(cfg, ready_key):
             on_apply(cfg, ready_key)
-            self.close()
+            self.accept()
 
         self.panel = SetupPanel(scroll, config, records_root, runtime, apply_and_close)
-        self.panel.pack(fill='both', expand=True)
-        self.config = self.panel.config
-        self._close_poll_id = self.after(80, self._check_close)
-        self.transient(master)
-        self.grab_set()
+        scroll.setWidget(self.panel)
 
-    def _check_close(self):
-        if not self.winfo_exists():
-            return
-        if self._closing and (self.panel.worker is None or not self.panel.worker.is_alive()):
-            self.close()
-            return
-        self._close_poll_id = self.after(80, self._check_close)
-
-    def close(self):
-        if self.panel.worker and self.panel.worker.is_alive():
-            self._closing = True
-            self.panel.cancel()
-            return
+    def closeEvent(self, event):
         self.panel.shutdown()
-        try:
-            self.after_cancel(self._close_poll_id)
-        except tk.TclError:
-            pass
-        self.grab_release()
-        self.destroy()
-
-    def __getattr__(self, name):
-        return getattr(self.panel, name)
-
-    def __setattr__(self, name, value):
-        if name in ('panel', '_closing', '_close_poll_id', 'config') or 'panel' not in self.__dict__:
-            super().__setattr__(name, value)
-            if name == 'config' and 'panel' in self.__dict__:
-                self.panel.config = value
-        elif hasattr(self.__dict__['panel'], name):
-            setattr(self.__dict__['panel'], name, value)
-        else:
-            super().__setattr__(name, value)
+        super().closeEvent(event)

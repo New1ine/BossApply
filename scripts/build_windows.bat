@@ -23,7 +23,7 @@ popd
 exit /b 0
 
 :build
-python.exe -I -c "from importlib.metadata import version; import qrcode; from PIL import ImageTk; version('PyInstaller'); version('customtkinter')"
+python.exe -I -c "from importlib.metadata import version; import qrcode; from PIL import Image; import PySide6.QtWidgets; version('PyInstaller')"
 if errorlevel 1 (
     >&2 echo Activate the Python environment with the project requirements and PyInstaller installed.
     exit /b 1
@@ -68,7 +68,21 @@ if "%REQUIRE_UI_PROBE%"=="1" (
 )
 python.exe -I -m PyInstaller --noconfirm --clean --noupx %PYI_MODE% --windowed --name BossApply ^
     --distpath "%STAGING_DIR%" ^
-    --collect-data customtkinter ^
+    --exclude-module tkinter ^
+    --exclude-module customtkinter ^
+    --exclude-module PySide6.QtNetwork ^
+    --exclude-module PySide6.QtQml ^
+    --exclude-module PySide6.QtQuick ^
+    --exclude-module PySide6.QtQuickWidgets ^
+    --exclude-module PySide6.QtSql ^
+    --exclude-module PySide6.QtSvg ^
+    --exclude-module PySide6.QtOpenGL ^
+    --exclude-module PySide6.QtOpenGLWidgets ^
+    --exclude-module PySide6.QtPrintSupport ^
+    --exclude-module PySide6.QtTest ^
+    --exclude-module PySide6.QtXml ^
+    --exclude-module PySide6.QtDBus ^
+    --exclude-module PySide6.QtConcurrent ^
     --add-binary "%ADB_SOURCE%\adb.exe:platform-tools" ^
     --add-binary "%ADB_SOURCE%\AdbWinApi.dll:platform-tools" ^
     --add-binary "%ADB_SOURCE%\AdbWinUsbApi.dll:platform-tools" ^
