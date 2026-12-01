@@ -38,6 +38,34 @@ def available_model_names(config):
     return OllamaAnalyzer(model_config(config)).available_models()
 
 
+def delete_model(config):
+    """Delete the selected model from the target Ollama service and return remaining model names."""
+    options = model_config(config)
+    if not options.model:
+        raise ValueError('请先选择要卸载的模型')
+    url = urlsplit(options.base_url)
+    klass = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
+    connection = klass(url.hostname, url.port, timeout=options.connect_timeout)
+    try:
+        body = json.dumps({'model': options.model}, ensure_ascii=False).encode('utf-8')
+        connection.connect()
+        connection.sock.settimeout(options.timeout)
+        connection.request('DELETE', url.path.rstrip('/') + '/api/delete', body=body,
+                           headers={'Content-Type': 'application/json', 'Connection': 'close'})
+        response = connection.getresponse()
+        raw = response.read(65536)
+        if response.status < 200 or response.status >= 300:
+            detail = raw.decode('utf-8', errors='replace').strip()
+            raise RuntimeError(f'卸载模型失败（HTTP {response.status}）' + (f'：{detail}' if detail else ''))
+    except (socket.timeout, TimeoutError) as exc:
+        raise RuntimeError('卸载模型超时，请检查 Ollama 服务状态') from exc
+    except OSError as exc:
+        raise RuntimeError('无法连接 Ollama 服务，卸载失败') from exc
+    finally:
+        connection.close()
+    return available_model_names(config)
+
+
 def start_existing_local_service(config):
     """User-triggered launcher for the already-deployed portable runtime only."""
     options = model_config(config)

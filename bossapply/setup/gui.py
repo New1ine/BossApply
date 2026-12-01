@@ -18,8 +18,9 @@ import customtkinter as ctk
 from .catalog import candidate
 from .config import normalize_setup
 from .service import (
-    ModelPull, available_model_names, download_preview_by_name, inspect_service,
-    model_config, service_scope, start_existing_local_service, trial_job,
+    ModelPull, available_model_names, delete_model, download_preview_by_name,
+    inspect_service, model_config, service_scope, start_existing_local_service,
+    trial_job,
 )
 from ..analysis.contracts import AnalysisError
 from ..analysis.desktop import digest
@@ -184,6 +185,10 @@ class SetupPanel(ctk.CTkFrame):
         self.download_btn = primary_button(
             model_row, text="下载", height=32, width=68, corner_radius=8, command=self.download)
         self.controls.append(self.download_btn)
+
+        self.delete_btn = danger_button(
+            model_row, text="卸载", height=32, width=68, corner_radius=8, command=self.uninstall_model)
+        self.controls.append(self.delete_btn)
 
         self.cancel_btn = danger_button(
             model_row, text="取消", height=32, width=68, corner_radius=8, command=self.cancel)
@@ -460,9 +465,11 @@ class SetupPanel(ctk.CTkFrame):
         if not selected:
             self.install_badge.configure(text="未选择", text_color=MUTED, fg_color=NEUTRAL_BG)
             self.download_btn.pack_forget()
+            self.delete_btn.pack_forget()
             return
         if self.installed_models is None:
             self.install_badge.configure(text="待检测", text_color=MUTED, fg_color=NEUTRAL_BG)
+            self.delete_btn.pack_forget()
             if not busy:
                 self.download_btn.pack(side="left")
             return
@@ -472,8 +479,11 @@ class SetupPanel(ctk.CTkFrame):
         if installed:
             self.install_badge.configure(text="已安装", text_color=SUCCESS_TEXT, fg_color=SUCCESS_SOFT)
             self.download_btn.pack_forget()
+            if not busy:
+                self.delete_btn.pack(side="left")
         else:
             self.install_badge.configure(text="未安装", text_color=MUTED, fg_color=NEUTRAL_BG)
+            self.delete_btn.pack_forget()
             if not busy:
                 self.download_btn.pack(side="left")
 
@@ -617,11 +627,14 @@ class SetupPanel(ctk.CTkFrame):
             control.configure(state='disabled')
         if kind == 'download':
             self.download_btn.pack_forget()
+            self.delete_btn.pack_forget()
             self.cancel_btn.pack(side='left')
             self.download_bar.set(0)
             self.download_pct.configure(text='0%')
             self.progress_row.pack(fill='x', padx=18, pady=(0, 8))
         elif not silent:
+            self.download_btn.pack_forget()
+            self.delete_btn.pack_forget()
             self.cancel_btn.pack(side='left')
         if not silent:
             self._clear_error()
@@ -681,6 +694,24 @@ class SetupPanel(ctk.CTkFrame):
             return inspect_service(cfg)
 
         self.launch('download', download_task, cfg)
+
+    def uninstall_model(self):
+        if self._external_locked or (self.worker and self.worker.is_alive()):
+            return
+        try:
+            cfg = self.current()
+        except ValueError as exc:
+            self.show(str(exc), is_error=True)
+            return
+        model = cfg['analysis']['model']
+        if not model:
+            return
+        if not messagebox.askyesno(
+            '卸载模型', f'确定从 Ollama 卸载模型 {model}？\n\n卸载后如需再次使用需重新下载。',
+            parent=self.winfo_toplevel(),
+        ):
+            return
+        self.launch('delete', lambda records: delete_model(cfg), cfg)
 
     def apply(self):
         try:
@@ -757,14 +788,25 @@ class SetupPanel(ctk.CTkFrame):
                 except ValueError:
                     current_key = None
                 if self.stopped.is_set():
+                    self._update_install_badge()
                     self.show('操作已取消')
                 elif key != current_key:
+                    self._update_install_badge()
                     self.show('设置已变化，旧结果已丢弃')
                 elif status == 'error':
                     if kind in ('models', 'start'):
                         self.service_connected = False
                         self._update_service_indicator()
+                    self._update_install_badge()
                     self.show(value, is_error=True)
+                elif kind == 'delete':
+                    self.installed_models = value
+                    self.service_connected = True
+                    self.report = self.report_key = self.trial_context = None
+                    self.render_models()
+                    self._update_service_indicator()
+                    self._update_install_badge()
+                    self.show('模型已卸载')
                 elif kind in ('models', 'start'):
                     self.installed_models = value
                     self.service_connected = True
