@@ -155,13 +155,17 @@ def _extract_ollama_zip(zip_path: Path, *, progress_cb=None, stopped=None) -> Pa
                     exe_rel = name
             if not exe_rel:
                 raise ValueError('所选 ZIP 中未找到 ollama.exe，请确认是官方 Windows 便携包')
-            total = len(members) or 1
-            for idx, info in enumerate(members, 1):
+            total_bytes = sum(max(0, info.file_size) for info in members) or len(members) or 1
+            done_bytes = 0
+            if progress_cb is not None:
+                progress_cb({'completed': 0, 'total': total_bytes, 'stage': 'extract'})
+            for info in members:
                 if stopped is not None and stopped.is_set():
                     raise RuntimeError('已取消安装')
                 zf.extract(info, staging_dir)
+                done_bytes += max(0, info.file_size) if total_bytes > len(members) else 1
                 if progress_cb is not None:
-                    progress_cb({'completed': idx, 'total': total, 'stage': 'extract'})
+                    progress_cb({'completed': done_bytes, 'total': total_bytes, 'stage': 'extract'})
     except zipfile.BadZipFile as exc:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise ValueError('所选文件不是有效的 ZIP 压缩包') from exc
@@ -182,6 +186,8 @@ def _extract_ollama_zip(zip_path: Path, *, progress_cb=None, stopped=None) -> Pa
 def install_local_ollama_zip(config, zip_path, *, progress_cb=None, stopped=None):
     """Extract a user-supplied ollama-windows-amd64.zip into local-ai/Ollama and start it."""
     _extract_ollama_zip(Path(zip_path), progress_cb=progress_cb, stopped=stopped)
+    if progress_cb is not None:
+        progress_cb({'stage': 'starting'})
     return start_existing_local_service(config)
 
 
@@ -192,6 +198,9 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
     ollama_dir.mkdir(parents=True, exist_ok=True)
     part_path = ollama_dir / 'ollama-windows-amd64.zip.part'
     zip_path = ollama_dir / 'ollama-windows-amd64.zip'
+
+    if progress_cb is not None:
+        progress_cb({'completed': 0, 'total': 0, 'stage': 'download'})
 
     urls = ollama_download_urls()
     last_error = None
@@ -238,6 +247,8 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
         _extract_ollama_zip(zip_path, progress_cb=progress_cb, stopped=stopped)
     finally:
         zip_path.unlink(missing_ok=True)
+    if progress_cb is not None:
+        progress_cb({'stage': 'starting'})
     return start_existing_local_service(config)
 
 

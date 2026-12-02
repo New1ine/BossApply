@@ -242,7 +242,7 @@ class SetupPanel(QWidget):
         self.download_bar.setTextVisible(False)
         prog_layout.addWidget(self.download_bar, 1)
         self.download_pct = QLabel("0%", self.progress_row)
-        self.download_pct.setFixedWidth(40)
+        self.download_pct.setMinimumWidth(84)
         self.download_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.download_pct.setProperty("role", "muted")
         prog_layout.addWidget(self.download_pct)
@@ -658,8 +658,13 @@ class SetupPanel(QWidget):
             self.download_btn.hide()
             self.delete_btn.hide()
             self.cancel_btn.show()
-            self.download_bar.setValue(0)
-            self.download_pct.setText('0%')
+            if kind == 'install_ollama':
+                self.download_bar.setRange(0, 0)
+                self.download_pct.setText('连接中…')
+            else:
+                self.download_bar.setRange(0, 100)
+                self.download_bar.setValue(0)
+                self.download_pct.setText('0%')
             self.progress_row.show()
         elif not silent:
             self.download_btn.hide()
@@ -826,9 +831,28 @@ class SetupPanel(QWidget):
                 status, kind, key, value = self.events.get_nowait()
                 if status == 'progress':
                     if not self.stopped.is_set():
+                        stage = value.get('stage')
                         completed = value.get('completed')
                         total = value.get('total')
-                        if isinstance(completed, int) and isinstance(total, int) and total > 0:
+                        if stage == 'starting':
+                            self.download_bar.setRange(0, 0)
+                            self.download_pct.setText("启动中…")
+                        elif stage == 'extract':
+                            self.download_bar.setRange(0, 100)
+                            pct = max(0, min(100, int(round(completed / total * 100)))) if isinstance(completed, int) and isinstance(total, int) and total > 0 else 0
+                            self.download_bar.setValue(pct)
+                            self.download_pct.setText(f"解压中 {pct}%")
+                        elif stage == 'download':
+                            if isinstance(completed, int) and isinstance(total, int) and total > 0:
+                                self.download_bar.setRange(0, 100)
+                                pct = max(0, min(100, int(round(completed / total * 100))))
+                                self.download_bar.setValue(pct)
+                                self.download_pct.setText(f"下载中 {pct}%")
+                            else:
+                                self.download_bar.setRange(0, 0)
+                                self.download_pct.setText("连接中…")
+                        elif isinstance(completed, int) and isinstance(total, int) and total > 0:
+                            self.download_bar.setRange(0, 100)
                             pct = max(0, min(100, int(round(completed / total * 100))))
                             self.download_bar.setValue(pct)
                             self.download_pct.setText(f"{pct}%")
@@ -837,6 +861,7 @@ class SetupPanel(QWidget):
                 for control in self.controls:
                     control.setEnabled(active)
                 self.cancel_btn.hide()
+                self.download_bar.setRange(0, 100)
                 self.progress_row.hide()
                 self.pull = None
                 try:
