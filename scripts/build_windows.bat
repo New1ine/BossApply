@@ -61,12 +61,7 @@ copy /Y "build\android\BossApplyScrollGesture.jar" "build\scroll-gesture-bundle\
 if errorlevel 1 exit /b 1
 
 set "STAGING_DIR=build\release-windows"
-if "%REQUIRE_UI_PROBE%"=="1" (
-    set "PYI_MODE=--onedir"
-) else (
-    set "PYI_MODE=--onefile"
-)
-python.exe -I -m PyInstaller --noconfirm --clean --noupx %PYI_MODE% --windowed --name BossApply ^
+python.exe -I -m PyInstaller --noconfirm --clean --noupx --onedir --windowed --name BossApply ^
     --distpath "%STAGING_DIR%" ^
     --exclude-module tkinter ^
     --exclude-module customtkinter ^
@@ -91,31 +86,21 @@ python.exe -I -m PyInstaller --noconfirm --clean --noupx %PYI_MODE% --windowed -
     %ADB_NOTICE% %UI_PROBE% gui.py
 if errorlevel 1 exit /b 1
 if not exist "dist\." mkdir "dist"
-if "%REQUIRE_UI_PROBE%"=="1" (
-    if not exist "%STAGING_DIR%\BossApply\BossApply.exe" (
-        >&2 echo Build output %STAGING_DIR%\BossApply\BossApply.exe is missing.
-        exit /b 1
-    )
-    if exist "dist\BossApply" rmdir /S /Q "dist\BossApply"
-    xcopy /E /I /Y /Q "%STAGING_DIR%\BossApply" "dist\BossApply" >nul
-    if errorlevel 1 exit /b 1
-    mkdir "dist\BossApply\local-ai\Ollama" 2>nul
-    mkdir "dist\BossApply\local-ai\OllamaModels" 2>nul
-    copy /Y "local-ai\README.md" "dist\BossApply\local-ai\README.md" >nul
-    copy /Y "local-ai\layout.json" "dist\BossApply\local-ai\layout.json" >nul
-    copy /Y "local-ai\Ollama\Start-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
-    copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
-    if exist "dist\BossApply-Windows.zip" del /F /Q "dist\BossApply-Windows.zip"
-    python.exe -I -c "import shutil; shutil.make_archive('dist/BossApply-Windows', 'zip', 'dist', 'BossApply')"
-    if errorlevel 1 exit /b 1
-    echo Build finished: dist\BossApply\ and dist\BossApply-Windows.zip
-) else (
-    if not exist "%STAGING_DIR%\BossApply.exe" (
-        >&2 echo Build output %STAGING_DIR%\BossApply.exe is missing.
-        exit /b 1
-    )
-    move /Y "%STAGING_DIR%\BossApply.exe" "dist\BossApply.exe" >nul
-    if errorlevel 1 exit /b 1
-    echo Build finished: dist\BossApply.exe
+if not exist "%STAGING_DIR%\BossApply\BossApply.exe" (
+    >&2 echo Build output %STAGING_DIR%\BossApply\BossApply.exe is missing.
+    exit /b 1
 )
+if exist "dist\BossApply" rmdir /S /Q "dist\BossApply"
+xcopy /E /I /Y /Q "%STAGING_DIR%\BossApply" "dist\BossApply" >nul
+if errorlevel 1 exit /b 1
+mkdir "dist\BossApply\local-ai\Ollama" 2>nul
+mkdir "dist\BossApply\local-ai\OllamaModels" 2>nul
+copy /Y "local-ai\README.md" "dist\BossApply\local-ai\README.md" >nul
+copy /Y "local-ai\layout.json" "dist\BossApply\local-ai\layout.json" >nul
+copy /Y "local-ai\Ollama\Start-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
+copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
+if exist "dist\BossApply-Windows.zip" del /F /Q "dist\BossApply-Windows.zip"
+python.exe -I -c "import shutil; shutil.make_archive('dist/BossApply-Windows', 'zip', 'dist', 'BossApply')"
+if errorlevel 1 exit /b 1
+echo Build finished: dist\BossApply\ and dist\BossApply-Windows.zip
 exit /b 0
