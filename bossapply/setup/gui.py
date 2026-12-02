@@ -173,6 +173,7 @@ class SetupPanel(QWidget):
 
         self.model_menu = NoWheelComboBox(self)
         self.model_menu.setFixedHeight(HEIGHT_CONTROL)
+        self.model_menu.setPlaceholderText("请选择模型")
         self.model_menu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.model_menu.setMinimumContentsLength(10)
         self.model_menu.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -546,7 +547,7 @@ class SetupPanel(QWidget):
             if chosen:
                 self.model_menu.setCurrentText(chosen)
             else:
-                self.model_menu.setCurrentIndex(0)
+                self.model_menu.setCurrentIndex(-1)
         finally:
             self.model_menu.blockSignals(False)
 
@@ -807,15 +808,22 @@ class SetupPanel(QWidget):
         self._poll_timer.stop()
 
     def _auto_mount_installed_model(self, installed):
-        if not installed or self._user_picked_model:
+        if self._user_picked_model:
             return
         current = self.model_text()
-        if not current or current not in installed:
+        target = None
+        if installed:
+            if not current or current not in installed:
+                target = installed[0]
+        elif not current:
+            # Fresh Ollama with no models yet: preselect the recommended curated tier so Download is immediately ready.
+            target = 'qwen2.5:7b-instruct-q4_K_M'
+        if target:
             self._suspend_signals = True
             try:
-                self._model_name = installed[0]
-                self._analysis_state['model'] = installed[0]
-                self.fields['model'].setText(installed[0])
+                self._model_name = target
+                self._analysis_state['model'] = target
+                self.fields['model'].setText(target)
             finally:
                 self._suspend_signals = False
             self.render_models()
