@@ -62,15 +62,16 @@ FONT_FAMILY = "Microsoft YaHei UI" if sys.platform == "win32" else "Noto Sans CJ
 MONO_FONT_FAMILY = "Consolas" if sys.platform == "win32" else "DejaVu Sans Mono"
 
 
-def _check_svg_url() -> str:
+def _asset_path(filename: str) -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        bundled = Path(sys._MEIPASS) / "bossapply" / "assets" / "check.svg"
+        bundled = Path(sys._MEIPASS) / "bossapply" / "assets" / filename
         if bundled.is_file():
-            return bundled.as_posix()
-    return (Path(__file__).resolve().parent / "assets" / "check.svg").as_posix()
+            return bundled
+    return Path(__file__).resolve().parent / "assets" / filename
 
 
-CHECK_SVG_URL = _check_svg_url()
+CHECK_SVG_URL = _asset_path("check.svg").as_posix()
+APP_ICON_PATH = str(_asset_path("app_icon.ico" if sys.platform == "win32" else "app_icon.png"))
 
 APP_QSS = f"""
 QWidget {{

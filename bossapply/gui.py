@@ -23,7 +23,8 @@ from PySide6.QtCore import (
     QEasingCurve, QEvent, QPropertyAnimation, QRect, QRectF, Qt, QTimer, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QGuiApplication, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut,
+    QColor, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen,
+    QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout,
@@ -39,7 +40,7 @@ from .engine.adb_client import AdbClient
 from .engine.job_filters import daily_to_monthly_k, monthly_k_to_daily
 from .engine.ui_probe import component_status, install_probe, uninstall_probe
 from .theme import (
-    ACCENT, APP_QSS, HEIGHT_CONTROL, HEIGHT_PRIMARY, MAX_KEYWORDS,
+    ACCENT, APP_ICON_PATH, APP_QSS, HEIGHT_CONTROL, HEIGHT_PRIMARY, MAX_KEYWORDS,
     SLATE_200, SLATE_400, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SUCCESS,
     AdaptiveStackedWidget, ElidedLabel, FocusAwarePlainTextEdit, InfoField,
     KeywordRow, NoWheelComboBox, SegmentedControl, ToggleSwitch, make_button,
@@ -420,6 +421,8 @@ class Desktop(QMainWindow):
         super().__init__()
         self.cfg = read_config() if cfg is None else normalize_config(cfg)
         self.setWindowTitle("BossApply")
+        if Path(APP_ICON_PATH).is_file():
+            self.setWindowIcon(QIcon(APP_ICON_PATH))
 
         self.events: queue.Queue = queue.Queue()
         self.device_choices: dict[str, tuple[str, int]] = {}
@@ -2282,7 +2285,15 @@ class Desktop(QMainWindow):
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("BossApply.Desktop")
+        except (AttributeError, OSError):
+            pass
     app = QApplication.instance() or QApplication(sys.argv)
+    if Path(APP_ICON_PATH).is_file():
+        app.setWindowIcon(QIcon(APP_ICON_PATH))
     app.setStyleSheet(APP_QSS)
     try:
         cfg = read_config()

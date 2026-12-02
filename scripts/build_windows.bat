@@ -62,6 +62,7 @@ if errorlevel 1 exit /b 1
 
 set "STAGING_DIR=build\release-windows"
 python.exe -I -m PyInstaller --noconfirm --clean --noupx --onedir --windowed --name BossApply ^
+    --icon "bossapply\assets\app_icon.ico" ^
     --distpath "%STAGING_DIR%" ^
     --exclude-module tkinter ^
     --exclude-module customtkinter ^
@@ -83,6 +84,8 @@ python.exe -I -m PyInstaller --noconfirm --clean --noupx --onedir --windowed --n
     --add-data "build\scroll-gesture-bundle\ScrollGesture.jar:android-probe" ^
     --add-data "bossapply\analysis\ai_prompts.json:bossapply/analysis" ^
     --add-data "bossapply\assets\check.svg:bossapply/assets" ^
+    --add-data "bossapply\assets\app_icon.ico:bossapply/assets" ^
+    --add-data "bossapply\assets\app_icon.png:bossapply/assets" ^
     %ADB_NOTICE% %UI_PROBE% gui.py
 if errorlevel 1 exit /b 1
 if not exist "dist\." mkdir "dist"
