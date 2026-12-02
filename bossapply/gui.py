@@ -9,6 +9,7 @@ import queue
 import re
 import sys
 import threading
+import time
 
 import qrcode
 from PIL import Image
@@ -431,6 +432,8 @@ class Desktop(QMainWindow):
         self.device_cancel = None
         self._silent_scan = False
         self.closing = False
+        self._close_started_at = None
+        self.SETUP_CLOSE_WAIT_SECONDS = 2.5
         self._loading = True
         self._qr_cancel = None
         self._component_status = None
@@ -2189,7 +2192,11 @@ class Desktop(QMainWindow):
         state = CONTROLLER.snapshot()
         setup_busy = (self.setup_panel is not None and self.setup_panel.worker is not None
                       and self.setup_panel.worker.is_alive())
-        if self.closing and not state['running'] and self.device_operation is None and not setup_busy:
+        setup_wait_expired = (
+            self._close_started_at is not None
+            and (time.monotonic() - self._close_started_at) >= self.SETUP_CLOSE_WAIT_SECONDS
+        )
+        if self.closing and not state['running'] and self.device_operation is None and (not setup_busy or setup_wait_expired):
             if self.setup_panel is not None:
                 self.setup_panel.shutdown()
             self._poll_timer.stop()
@@ -2261,6 +2268,7 @@ class Desktop(QMainWindow):
                       and self.setup_panel.worker.is_alive())
         if not self.closing:
             self.closing = True
+            self._close_started_at = time.monotonic()
             self.cancel_qr_pairing()
             self._autosave_timer.stop()
             self._status_clear_timer.stop()
@@ -2275,7 +2283,9 @@ class Desktop(QMainWindow):
                 self._set_status("等待组件操作完成后关闭…" if changing_probe else "正在停止操作并关闭…")
                 event.ignore()
                 return
-        if state['running'] or self.device_operation is not None or setup_busy:
+        # Second close request (or post-timeout close from _poll):
+        # never let a daemon setup worker deadlock window close.
+        if state['running'] or self.device_operation is not None:
             event.ignore()
             return
         if self.setup_panel is not None:

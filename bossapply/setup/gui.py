@@ -15,10 +15,10 @@ from PySide6.QtWidgets import (
 
 from .config import normalize_setup
 from .service import (
-    ModelPull, available_model_names, delete_model, download_preview_by_name,
-    has_local_ollama, inspect_service, install_local_ollama_online,
-    install_local_ollama_zip, model_config, service_scope,
-    start_existing_local_service,
+    ModelPull, PullCancelled, available_model_names, delete_model,
+    download_preview_by_name, has_local_ollama, inspect_service,
+    install_local_ollama_online, install_local_ollama_zip, model_config,
+    service_scope, start_existing_local_service,
 )
 from ..analysis.contracts import AnalysisError
 from ..analysis.desktop import digest
@@ -613,7 +613,7 @@ class SetupPanel(QWidget):
             self.show(str(exc), is_error=True)
             return
         if has_local_ollama():
-            self.launch('start', lambda records: start_existing_local_service(cfg), cfg)
+            self.launch('start', lambda records: start_existing_local_service(cfg, stopped=self.stopped), cfg)
             return
         text = "未检测到本机 Ollama。可自动下载便携版（有代理走官方源，无代理走国内镜像），或导入本地 ollama-windows-amd64.zip。"
         self._show_confirm('install_ollama', {'cfg': cfg}, text, '在线安装', 'primary', show_alt=True)
@@ -763,6 +763,8 @@ class SetupPanel(QWidget):
             if self.stopped.is_set():
                 self.pull.cancel()
             self.pull.run(user_requested=True)
+            if self.stopped.is_set():
+                raise PullCancelled('已取消下载')
             return inspect_service(cfg)
 
         self.launch('download', download_task, cfg)

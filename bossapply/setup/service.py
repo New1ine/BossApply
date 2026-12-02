@@ -183,12 +183,37 @@ def _extract_ollama_zip(zip_path: Path, *, progress_cb=None, stopped=None) -> Pa
     return installed_exe
 
 
+def _close_http_response(resp):
+    if resp is None:
+        return
+    sock = None
+    fp = getattr(resp, 'fp', None)
+    if fp is not None:
+        raw = getattr(fp, 'raw', fp)
+        sock = getattr(raw, '_sock', None) or getattr(fp, '_sock', None)
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    try:
+        resp.close()
+    except OSError:
+        pass
+
+
 def install_local_ollama_zip(config, zip_path, *, progress_cb=None, stopped=None):
     """Extract a user-supplied ollama-windows-amd64.zip into local-ai/Ollama and start it."""
     _extract_ollama_zip(Path(zip_path), progress_cb=progress_cb, stopped=stopped)
+    if stopped is not None and stopped.is_set():
+        raise RuntimeError('已取消安装')
     if progress_cb is not None:
         progress_cb({'stage': 'starting'})
-    return start_existing_local_service(config)
+    return start_existing_local_service(config, stopped=stopped)
 
 
 def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
@@ -203,57 +228,98 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
         progress_cb({'completed': 0, 'total': 0, 'stage': 'download'})
 
     urls = ollama_download_urls()
-    last_error = None
-    downloaded_ok = False
-    for url in urls:
-        if stopped is not None and stopped.is_set():
-            raise RuntimeError('已取消下载')
-        if part_path.exists():
-            part_path.unlink(missing_ok=True)
-        try:
-            req = urllib.request.Request(url, headers={'User-Agent': 'BossApply/1.0'})
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                total_hdr = resp.headers.get('Content-Length')
-                total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
-                completed = 0
-                with open(part_path, 'wb') as out:
-                    while True:
-                        if stopped is not None and stopped.is_set():
-                            raise RuntimeError('已取消下载')
-                        chunk = resp.read(262144)
-                        if not chunk:
-                            break
-                        out.write(chunk)
-                        completed += len(chunk)
-                        if progress_cb is not None and total > 0:
-                            progress_cb({'completed': completed, 'total': total, 'stage': 'download'})
-            if part_path.stat().st_size < 1_000_000:
-                raise RuntimeError('下载文件不完整，尝试下一个镜像源')
-            if zip_path.exists():
-                zip_path.unlink(missing_ok=True)
-            part_path.rename(zip_path)
-            downloaded_ok = True
-            break
-        except (urllib.error.URLError, OSError, RuntimeError) as exc:
-            part_path.unlink(missing_ok=True)
-            if stopped is not None and stopped.is_set():
-                raise RuntimeError('已取消下载') from exc
-            last_error = exc
+    resp_lock = threading.Lock()
+    active_resp = [None]
 
-    if not downloaded_ok:
-        raise RuntimeError(f'下载 Ollama 失败，可手动下载后使用「导入 ZIP…」：{last_error}')
+    def _download_all():
+        last_error = None
+        downloaded_ok = False
+        for url in urls:
+            if stopped is not None and stopped.is_set():
+                raise RuntimeError('已取消下载')
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            try:
+                req = urllib.request.Request(url, headers={'User-Agent': 'BossApply/1.0'})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    with resp_lock:
+                        active_resp[0] = resp
+                    try:
+                        total_hdr = resp.headers.get('Content-Length')
+                        total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+                        completed = 0
+                        with open(part_path, 'wb') as out:
+                            while True:
+                                if stopped is not None and stopped.is_set():
+                                    raise RuntimeError('已取消下载')
+                                chunk = resp.read(262144)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                                completed += len(chunk)
+                                if progress_cb is not None and total > 0:
+                                    progress_cb({'completed': completed, 'total': total, 'stage': 'download'})
+                    finally:
+                        with resp_lock:
+                            if active_resp[0] is resp:
+                                active_resp[0] = None
+                if part_path.stat().st_size < 1_000_000:
+                    raise RuntimeError('下载文件不完整，尝试下一个镜像源')
+                if zip_path.exists():
+                    zip_path.unlink(missing_ok=True)
+                part_path.rename(zip_path)
+                downloaded_ok = True
+                break
+            except (urllib.error.URLError, OSError, RuntimeError) as exc:
+                part_path.unlink(missing_ok=True)
+                if stopped is not None and stopped.is_set():
+                    raise RuntimeError('已取消下载') from exc
+                last_error = exc
+        if not downloaded_ok:
+            raise RuntimeError(f'下载 Ollama 失败，可手动下载后使用「导入 ZIP…」：{last_error}')
+
+    if stopped is None:
+        _download_all()
+    else:
+        outcome = {}
+        done = threading.Event()
+
+        def _worker():
+            try:
+                _download_all()
+            except BaseException as exc:
+                outcome['error'] = exc
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=_worker, daemon=True, name='BossApply-ollama-download')
+        thread.start()
+        while not done.wait(0.05):
+            if stopped.is_set():
+                with resp_lock:
+                    resp = active_resp[0]
+                _close_http_response(resp)
+                raise RuntimeError('已取消下载')
+        if stopped.is_set():
+            raise RuntimeError('已取消下载')
+        if 'error' in outcome:
+            raise outcome['error']
 
     try:
         _extract_ollama_zip(zip_path, progress_cb=progress_cb, stopped=stopped)
     finally:
         zip_path.unlink(missing_ok=True)
+    if stopped is not None and stopped.is_set():
+        raise RuntimeError('已取消安装')
     if progress_cb is not None:
         progress_cb({'stage': 'starting'})
-    return start_existing_local_service(config)
+    return start_existing_local_service(config, stopped=stopped)
 
 
-def start_existing_local_service(config):
+def start_existing_local_service(config, *, stopped=None):
     """User-triggered launcher for portable or system-installed local Ollama."""
+    if stopped is not None and stopped.is_set():
+        raise RuntimeError('已取消操作')
     options = model_config(config)
     url = urlsplit(options.base_url)
     if (service_scope(options.base_url, config.get('setup', {}).get('service_location', 'auto')) != 'local'
@@ -287,12 +353,18 @@ def start_existing_local_service(config):
         )
 
     for attempt in range(15):
+        if stopped is not None and stopped.is_set():
+            raise RuntimeError('已取消操作')
         try:
             return available_model_names(config)
         except AnalysisError:
             if attempt == 14:
                 raise
-            time.sleep(.3)
+            if stopped is not None:
+                if stopped.wait(.3):
+                    raise RuntimeError('已取消操作')
+            else:
+                time.sleep(.3)
 
 
 def read_residency(analyzer):
