@@ -24,7 +24,7 @@ from ..analysis.settings import normalize_analysis
 from ..app_log import log_error, log_info
 from ..diagnostics import Records
 from ..theme import (
-    HEIGHT_CONTROL, SPACE_1, SPACE_2, SPACE_3, make_button,
+    HEIGHT_CONTROL, SPACE_1, SPACE_2, SPACE_3, NoWheelComboBox, make_button,
     set_widget_property,
 )
 
@@ -169,7 +169,7 @@ class SetupPanel(QWidget):
         model_row.setContentsMargins(0, 0, 0, 0)
         model_row.setSpacing(SPACE_2)
 
-        self.model_menu = QComboBox(self)
+        self.model_menu = NoWheelComboBox(self)
         self.model_menu.setFixedHeight(HEIGHT_CONTROL)
         self.model_menu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.model_menu.setMinimumContentsLength(10)
@@ -303,7 +303,7 @@ class SetupPanel(QWidget):
         think_lbl.setFixedWidth(68)
         think_lbl.setProperty("role", "muted")
         think_row.addWidget(think_lbl)
-        self.think = QComboBox(self.advanced)
+        self.think = NoWheelComboBox(self.advanced)
         self.think.addItems(['关闭', '开启', '模型默认'])
         self.think.setFixedSize(112, HEIGHT_CONTROL)
         self.think.setCurrentText(THINK_TO_LABEL.get(self._analysis_state.get('think'), '关闭'))

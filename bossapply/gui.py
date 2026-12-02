@@ -42,8 +42,8 @@ from .theme import (
     ACCENT, APP_QSS, HEIGHT_CONTROL, HEIGHT_PRIMARY, MAX_KEYWORDS,
     SLATE_200, SLATE_400, SPACE_1, SPACE_2, SPACE_3, SPACE_4, SUCCESS,
     AdaptiveStackedWidget, ElidedLabel, FocusAwarePlainTextEdit, InfoField,
-    KeywordRow, SegmentedControl, ToggleSwitch, make_button, make_card,
-    make_divider, set_button_variant, set_widget_property,
+    KeywordRow, NoWheelComboBox, SegmentedControl, ToggleSwitch, make_button,
+    make_card, make_divider, set_button_variant, set_widget_property,
 )
 
 DAILY_GOAL = 150
@@ -490,16 +490,17 @@ class Desktop(QMainWindow):
         inner = self.delivery_scroll.widget()
         inner.setFixedWidth(desired_w)
         self.layout().activate()
-        content_h = inner.heightForWidth(desired_w) if inner.hasHeightForWidth() else inner.sizeHint().height()
+        task_h = self.task_card.sizeHint().height()
         inner.setMinimumWidth(0)
         inner.setMaximumWidth(16777215)
+        log_peek = 44  # show "运行日志" card header peeking cleanly above bottom bar
+        content_h = SPACE_4 + task_h + SPACE_3 + log_peek
         chrome_h = (
             self.topbar.sizeHint().height()
-            + self.log_bar.sizeHint().height()
             + self.bottom_bar.sizeHint().height()
-            + 8
+            + 4
         )
-        desired_h = max(480, content_h + chrome_h)
+        desired_h = max(480, content_h + chrome_h - 36)
 
         screen = QGuiApplication.primaryScreen()
         if screen is not None:
@@ -571,25 +572,6 @@ class Desktop(QMainWindow):
         self.delivery_scroll = self._make_scroll_page()
         self._build_delivery_page(self.delivery_scroll.widget().layout())
         body_layout.addWidget(self.delivery_scroll, 1)
-
-        # --- Collapsible Log Section (above fixed bottom bar) ---
-        self.log_bar = QWidget(self.body_container)
-        log_layout = QVBoxLayout(self.log_bar)
-        log_layout.setContentsMargins(SPACE_4, 0, SPACE_4, SPACE_2)
-        log_layout.setSpacing(SPACE_1)
-
-        self.log_toggle_btn = make_button("运行日志 ▸", "log_toggle", height=HEIGHT_CONTROL, on_click=self._toggle_logs)
-        log_layout.addWidget(self.log_toggle_btn, 0, Qt.AlignLeft)
-
-        self.logs = FocusAwarePlainTextEdit(require_focus_for_wheel=False, enter_commits=False, parent=self.log_bar)
-        self.logs.setObjectName("LogBox")
-        self.logs.setReadOnly(True)
-        self.logs.setPlaceholderText("暂无运行记录")
-        self.logs.setFixedHeight(140)
-        self.logs.ctrl_enter_pressed.connect(self.start)
-        self.logs.hide()
-        log_layout.addWidget(self.logs)
-        body_layout.addWidget(self.log_bar)
 
         # --- Fixed Bottom Action Bar ---
         self.bottom_bar = QFrame(self.body_container)
@@ -679,41 +661,42 @@ class Desktop(QMainWindow):
         header.addStretch(1)
         tc.addLayout(header)
 
-        # Shared profile-card info strip: 期望薪资 + 目标份数 + 允许面议
+        # Shared profile-card info strip: 期望薪资（含允许面议）+ 目标份数
         info_strip = QHBoxLayout()
         info_strip.setContentsMargins(0, 0, 0, 0)
-        info_strip.setSpacing(SPACE_2)
+        info_strip.setSpacing(SPACE_3)
+
+        self.allow_negotiable_salary = QCheckBox("允许面议", task_card)
+        self.allow_negotiable_salary.toggled.connect(lambda _v: self._schedule_autosave())
 
         self.salary_field = InfoField(
             "期望薪资", unit="K", range_mode=True,
-            validator=self._validate_salary_range, min_width=176, parent=task_card,
+            validator=self._validate_salary_range, min_width=240,
+            header_widget=self.allow_negotiable_salary, parent=task_card,
         )
         self.salary_field.committed.connect(self._schedule_autosave)
         info_strip.addWidget(self.salary_field)
 
         self.target_field = InfoField(
             "目标份数", unit="份", range_mode=False,
-            validator=self._validate_target, min_width=136, parent=task_card,
+            validator=self._validate_target, min_width=156, parent=task_card,
         )
         self.target_field.committed.connect(self._schedule_autosave)
         info_strip.addWidget(self.target_field)
 
         info_strip.addStretch(1)
-        self.allow_negotiable_salary = QCheckBox("允许面议", task_card)
-        self.allow_negotiable_salary.toggled.connect(lambda _v: self._schedule_autosave())
-        info_strip.addWidget(self.allow_negotiable_salary, 0, Qt.AlignBottom)
         tc.addLayout(info_strip)
 
-        # Keywords shared by both modes (hard exclusions before AI)
+        # Keywords shared by both modes + mode-switched stack (unified 4px row rhythm)
+        kw_and_mode = QVBoxLayout()
+        kw_and_mode.setContentsMargins(0, 0, 0, 0)
+        kw_and_mode.setSpacing(SPACE_1)
+
         self.keyword_filters: dict[str, KeywordRow] = {}
-        excl_box = QVBoxLayout()
-        excl_box.setContentsMargins(0, 0, 0, 0)
-        excl_box.setSpacing(SPACE_1)
         for kind, label in (("exclude", "排除岗位名"), ("require_exclude", "排除岗位要求")):
             row = KeywordRow(label, max_items=MAX_KEYWORDS, on_change=self._schedule_autosave, parent=task_card)
-            excl_box.addWidget(row)
+            kw_and_mode.addWidget(row)
             self.keyword_filters[kind] = row
-        tc.addLayout(excl_box)
 
         # Mode-switched content stack (Ordinary vs AI)
         self.mode_stack = AdaptiveStackedWidget(task_card)
@@ -794,7 +777,8 @@ class Desktop(QMainWindow):
         ai_layout.addLayout(ai_bottom)
 
         self.mode_stack.addWidget(self.ai_fields)
-        tc.addWidget(self.mode_stack)
+        kw_and_mode.addWidget(self.mode_stack)
+        tc.addLayout(kw_and_mode)
 
         # Divider + Send section inside the same card
         tc.addWidget(make_divider())
@@ -841,6 +825,24 @@ class Desktop(QMainWindow):
         tc.addWidget(self.image_area)
 
         content.addWidget(task_card)
+
+        # --- Card 2: 运行日志 ---
+        log_card = make_card()
+        self.log_card = log_card
+        lc = QVBoxLayout(log_card)
+        lc.setContentsMargins(SPACE_4, SPACE_3, SPACE_4, SPACE_3)
+        lc.setSpacing(SPACE_2)
+        log_title = QLabel("运行日志", log_card)
+        log_title.setProperty("role", "title")
+        lc.addWidget(log_title)
+        self.logs = FocusAwarePlainTextEdit(require_focus_for_wheel=False, enter_commits=False, parent=log_card)
+        self.logs.setObjectName("LogBox")
+        self.logs.setReadOnly(True)
+        self.logs.setPlaceholderText("暂无运行记录")
+        self.logs.setFixedHeight(112)
+        self.logs.ctrl_enter_pressed.connect(self.start)
+        lc.addWidget(self.logs)
+        content.addWidget(log_card)
         content.addStretch(1)
 
     def _build_settings_drawer(self):
@@ -867,23 +869,7 @@ class Desktop(QMainWindow):
         dp_layout.setContentsMargins(0, 0, 0, 0)
         dp_layout.setSpacing(0)
 
-        # Drawer header
-        hdr = QWidget(self.drawer_panel)
-        hdr_layout = QHBoxLayout(hdr)
-        hdr_layout.setContentsMargins(SPACE_4, SPACE_3, SPACE_3, SPACE_3)
-        hdr_layout.setSpacing(SPACE_2)
-        d_title = QLabel("设置", hdr)
-        d_title.setProperty("role", "title")
-        hdr_layout.addWidget(d_title)
-        hdr_layout.addStretch(1)
-        close_btn = make_button("×", "icon", height=HEIGHT_CONTROL, width=HEIGHT_CONTROL,
-                                on_click=self.close_settings_drawer)
-        close_btn.setToolTip("关闭设置")
-        hdr_layout.addWidget(close_btn)
-        dp_layout.addWidget(hdr)
-        dp_layout.addWidget(make_divider())
-
-        # Scrollable single-column body (no nested cards)
+        # Scrollable single-column body (no redundant header bar; toggle via topbar ⚙, scrim, or Esc)
         self.drawer_scroll = QScrollArea(self.drawer_panel)
         self.drawer_scroll.setWidgetResizable(True)
         self.drawer_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -914,7 +900,7 @@ class Desktop(QMainWindow):
         dev_row = QHBoxLayout()
         dev_row.setContentsMargins(0, 0, 0, 0)
         dev_row.setSpacing(SPACE_2)
-        self.device_menu = QComboBox(self.drawer_device_section)
+        self.device_menu = NoWheelComboBox(self.drawer_device_section)
         self.device_menu.setFixedHeight(HEIGHT_CONTROL)
         self.device_menu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.device_menu.setMinimumContentsLength(10)
@@ -934,8 +920,13 @@ class Desktop(QMainWindow):
         wt = QLabel("WiFi 无线调试", self.drawer_device_section)
         wt.setProperty("role", "section")
         wifi_top.addWidget(wt)
+        self.wifi_dot = QLabel("●", self.drawer_device_section)
+        self.wifi_dot.setProperty("role", "status_dot")
+        self.wifi_dot.setProperty("tone", "neutral")
+        wifi_top.addWidget(self.wifi_dot)
         self.wifi_status_label = QLabel("未连接", self.drawer_device_section)
-        self.wifi_status_label.setProperty("role", "muted")
+        self.wifi_status_label.setProperty("role", "status_text")
+        self.wifi_status_label.setProperty("tone", "neutral")
         wifi_top.addWidget(self.wifi_status_label)
         wifi_top.addStretch(1)
         self.wifi_toggle_btn = make_button("收起 ▾", "ghost", height=HEIGHT_CONTROL, on_click=self._toggle_wifi_panel)
@@ -1141,6 +1132,7 @@ class Desktop(QMainWindow):
 
         was_open = self._drawer_open
         self._drawer_open = True
+        set_widget_property(self.settings_btn, "active", "true")
         self._refresh_adb_path_display()
         self._update_probe_controls()
 
@@ -1182,6 +1174,7 @@ class Desktop(QMainWindow):
         if not self._drawer_open:
             return
         self._drawer_open = False
+        set_widget_property(self.settings_btn, "active", "false")
         self.cancel_qr_pairing()
         self._model_label()
         w, h, drawer_w = self._drawer_metrics()
@@ -2044,11 +2037,15 @@ class Desktop(QMainWindow):
         finally:
             self.device_menu.blockSignals(False)
         if devices:
+            set_widget_property(self.wifi_dot, "tone", "success")
             self.wifi_status_label.setText("已连接")
+            set_widget_property(self.wifi_status_label, "tone", "success")
             if self._wifi_open:
                 self._set_wifi_expanded(False)
         else:
+            set_widget_property(self.wifi_dot, "tone", "neutral")
             self.wifi_status_label.setText("未连接")
+            set_widget_property(self.wifi_status_label, "tone", "neutral")
             self._component_status = None
         self._update_device_pill()
         self._update_probe_controls()

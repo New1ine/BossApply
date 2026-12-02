@@ -10,9 +10,9 @@ from PySide6.QtGui import (
     QColor, QFontMetrics, QKeyEvent, QPainter, QWheelEvent,
 )
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLayout,
-    QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QAbstractButton, QButtonGroup, QComboBox, QFrame, QHBoxLayout, QLabel,
+    QLayout, QLineEdit, QPlainTextEdit, QPushButton, QSizePolicy,
+    QStackedWidget, QVBoxLayout, QWidget,
 )
 
 # Tailwind Slate palette + single blue accent
@@ -272,11 +272,16 @@ QLabel[role="status_text"][tone="accent"] {{
 
 /* InfoField (Profile Card) */
 QFrame#InfoField {{
-    background-color: transparent;
+    background-color: {SLATE_50};
+    border: 1px solid {SLATE_200};
     border-radius: 10px;
 }}
-QFrame#InfoField[hovered="true"], QFrame#InfoField[editing="true"] {{
-    background-color: {SLATE_50};
+QFrame#InfoField[hovered="true"] {{
+    border-color: {SLATE_300};
+}}
+QFrame#InfoField[editing="true"] {{
+    background-color: {WHITE};
+    border-color: {ACCENT};
 }}
 QLabel[role="info_label"] {{
     font-size: 12px;
@@ -381,7 +386,11 @@ QPushButton[variant="kw_tag"] {{
 }}
 QPushButton[variant="kw_tag"]:hover {{
     background-color: {SLATE_200};
-    color: {SLATE_900};
+    color: {DANGER};
+}}
+QPushButton[variant="kw_tag"]:disabled {{
+    background-color: {SLATE_100};
+    color: {SLATE_400};
 }}
 QPushButton[variant="kw_add"] {{
     background-color: {SLATE_100};
@@ -589,6 +598,10 @@ QPushButton[variant="icon"] {{
 QPushButton[variant="icon"]:hover {{
     background-color: {SLATE_100};
     color: {SLATE_900};
+}}
+QPushButton[variant="icon"][active="true"] {{
+    background-color: {ACCENT_SOFT};
+    color: {ACCENT};
 }}
 QPushButton[variant="model_link"] {{
     background-color: transparent;
@@ -979,7 +992,8 @@ class AdaptiveStackedWidget(QStackedWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.updateGeometry()
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
 
     def sizeHint(self):
         cur = self.currentWidget()
@@ -998,6 +1012,17 @@ class AdaptiveStackedWidget(QStackedWidget):
         if cur.hasHeightForWidth() and self.width() > 0:
             return QSize(hint.width(), cur.heightForWidth(self.width()))
         return hint
+
+
+class NoWheelComboBox(QComboBox):
+    """QComboBox that ignores mouse wheel events to prevent accidental selection changes while scrolling."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent):
+        event.ignore()
 
 
 class FocusAwarePlainTextEdit(QPlainTextEdit):
@@ -1122,7 +1147,7 @@ def _format_num(value) -> str:
 
 
 class InfoField(QFrame):
-    """Profile-card style read-only metric with zero-shift double-click inline editing.
+    """Profile-card style metric with crisp boundary and zero-shift click-to-edit.
 
     Supports both range mode (e.g. 期望薪资: 10 – 25K) and single-value mode (e.g. 目标份数: 100 份).
     """
@@ -1137,13 +1162,14 @@ class InfoField(QFrame):
         range_mode: bool = False,
         validator=None,
         min_width: int = 160,
+        header_widget: QWidget | None = None,
         parent=None,
     ):
         super().__init__(parent)
         self.setObjectName("InfoField")
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("双击修改")
+        self.setToolTip("点击修改")
         self.setFixedWidth(min_width)
 
         self._range_mode = range_mode
@@ -1154,17 +1180,21 @@ class InfoField(QFrame):
         self._values: tuple[str, str] = ("", "")
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
+        root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(4)
 
-        # Header row: label + hover pencil
+        # Header row: label + optional companion widget + always-present pencil
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(4)
+        header.setSpacing(6)
         self.title_label = QLabel(label, self)
         self.title_label.setProperty("role", "info_label")
         header.addWidget(self.title_label)
         header.addStretch(1)
+
+        if header_widget is not None:
+            header_widget.setParent(self)
+            header.addWidget(header_widget)
 
         self.pencil_btn = QPushButton("✎", self)
         self.pencil_btn.setProperty("variant", "info_pencil")
@@ -1172,7 +1202,6 @@ class InfoField(QFrame):
         self.pencil_btn.setCursor(Qt.PointingHandCursor)
         self.pencil_btn.setToolTip("修改")
         self.pencil_btn.clicked.connect(self.start_edit)
-        self.pencil_btn.setVisible(False)
         header.addWidget(self.pencil_btn)
         root.addLayout(header)
 
@@ -1310,17 +1339,31 @@ class InfoField(QFrame):
             self.error_label.clear()
             self.error_label.hide()
 
+    def _install_outside_click_filter(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None and not getattr(self, "_app_filter_installed", False):
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
+    def _remove_outside_click_filter(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None and getattr(self, "_app_filter_installed", False):
+            app.removeEventFilter(self)
+            self._app_filter_installed = False
+
     def start_edit(self):
         if not self._active or self._editing:
             return
         self._editing = True
         set_widget_property(self, "editing", "true")
-        self.pencil_btn.hide()
         self._set_invalid_state("")
         self.first_edit.setText(self._values[0])
         if self.second_edit is not None:
             self.second_edit.setText(self._values[1])
         self._stack.setCurrentIndex(1)
+        self._install_outside_click_filter()
         self.first_edit.setFocus()
         self.first_edit.selectAll()
 
@@ -1328,6 +1371,7 @@ class InfoField(QFrame):
         if not self._editing:
             return
         self._editing = False
+        self._remove_outside_click_filter()
         set_widget_property(self, "editing", "false")
         self._set_invalid_state("")
         self._stack.setCurrentIndex(0)
@@ -1351,6 +1395,7 @@ class InfoField(QFrame):
         changed = (low, high) != self._values
         self._values = (low, high)
         self._editing = False
+        self._remove_outside_click_filter()
         set_widget_property(self, "editing", "false")
         self._set_invalid_state("")
         self._stack.setCurrentIndex(0)
@@ -1359,9 +1404,16 @@ class InfoField(QFrame):
             self.committed.emit()
         return True
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.updateGeometry()
+    def hideEvent(self, event):
+        self._remove_outside_click_filter()
+        super().hideEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._active and not self._editing and self.rect().contains(event.pos()):
+            self.start_edit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1373,17 +1425,20 @@ class InfoField(QFrame):
     def enterEvent(self, event):
         if self._active and not self._editing:
             set_widget_property(self, "hovered", "true")
-            self.pencil_btn.show()
         super().enterEvent(event)
 
     def leaveEvent(self, event):
         set_widget_property(self, "hovered", "false")
-        self.pencil_btn.hide()
         super().leaveEvent(event)
 
     def eventFilter(self, obj, event):
+        etype = event.type()
+        if self._editing and etype == QEvent.MouseButtonPress:
+            local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
+            if not self.rect().contains(local_pos):
+                self.commit_edit()
+                return False
         if obj in (self.first_edit, self.second_edit):
-            etype = event.type()
             if etype == QEvent.KeyPress:
                 key = event.key()
                 if key == Qt.Key_Escape:
@@ -1409,15 +1464,13 @@ class InfoField(QFrame):
 
 
 class KeywordRow(QFrame):
-    """Read-only capsule tag row with zero-shift double-click / '+' inline editing."""
+    """CompactIndexChips-style keyword row: click any tag to remove, click '+' to add inline."""
 
     changed = Signal()
 
     def __init__(self, label: str, *, max_items: int = MAX_KEYWORDS, on_change=None, parent=None):
         super().__init__(parent)
         self.setObjectName("KeywordRow")
-        self.setAttribute(Qt.WA_Hover, True)
-        self.setToolTip("双击编辑")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         self.max_items = max_items
@@ -1425,8 +1478,10 @@ class KeywordRow(QFrame):
         self._items: list[str] = []
         self._legacy_disabled_items: list[str] | None = None
         self._editing = False
-        self._hovered = False
+        self._expanded_overflow = False
         self._active = True
+        self._rebuilding = False
+        self._app_filter_installed = False
         self._dynamic_widgets: list[QWidget] = []
 
         root = QHBoxLayout(self)
@@ -1451,11 +1506,11 @@ class KeywordRow(QFrame):
         self.empty_label.setFixedHeight(24)
         self.empty_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
-        self.add_hint_btn = QPushButton("＋", self.tag_container)
-        self.add_hint_btn.setProperty("variant", "kw_add")
-        self.add_hint_btn.setFixedHeight(24)
+        self.add_hint_btn = QPushButton("+", self.tag_container)
+        self.add_hint_btn.setProperty("variant", "index_add")
+        self.add_hint_btn.setFixedSize(24, 24)
         self.add_hint_btn.setCursor(Qt.PointingHandCursor)
-        self.add_hint_btn.setToolTip("编辑关键词")
+        self.add_hint_btn.setToolTip("添加关键词")
         self.add_hint_btn.clicked.connect(self.start_edit)
 
         self.inline_entry = QLineEdit(self.tag_container)
@@ -1472,6 +1527,20 @@ class KeywordRow(QFrame):
 
         self._render()
 
+    def _install_outside_click_filter(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None and not self._app_filter_installed:
+            app.installEventFilter(self)
+            self._app_filter_installed = True
+
+    def _remove_outside_click_filter(self):
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None and self._app_filter_installed:
+            app.removeEventFilter(self)
+            self._app_filter_installed = False
+
     def is_editing(self) -> bool:
         return self._editing
 
@@ -1479,7 +1548,7 @@ class KeywordRow(QFrame):
         self._active = bool(active)
         if not self._active and self._editing:
             self.finish_edit(commit=False)
-        self.setCursor(Qt.PointingHandCursor if self._active else Qt.ArrowCursor)
+        self._render()
 
     def load_config_group(self, enabled: bool, keywords: list[str]):
         clean = list(dict.fromkeys(str(k).strip() for k in (keywords or []) if str(k).strip()))
@@ -1490,6 +1559,8 @@ class KeywordRow(QFrame):
             self._items = []
             self._legacy_disabled_items = clean if clean else None
         self._editing = False
+        self._expanded_overflow = False
+        self._remove_outside_click_filter()
         set_widget_property(self, "editing", "false")
         self._render()
 
@@ -1506,6 +1577,7 @@ class KeywordRow(QFrame):
     def set_values(self, keywords: list[str], *, notify: bool = False):
         self._items = list(dict.fromkeys(str(k).strip() for k in (keywords or []) if str(k).strip()))
         self._legacy_disabled_items = None
+        self._expanded_overflow = False
         self._render()
         if notify:
             self._emit_change()
@@ -1527,6 +1599,8 @@ class KeywordRow(QFrame):
         return True
 
     def remove_keyword(self, value: str, *, notify: bool = True):
+        if not self._active:
+            return
         key = value.casefold()
         before = len(self._items)
         self._items = [item for item in self._items if item.casefold() != key]
@@ -1553,8 +1627,10 @@ class KeywordRow(QFrame):
         if not self._active or self._editing:
             return
         self._editing = True
+        self._expanded_overflow = True
         set_widget_property(self, "editing", "true")
         self._render()
+        self._install_outside_click_filter()
         if len(self._items) < self.max_items:
             self.inline_entry.setFocus()
         else:
@@ -1563,6 +1639,7 @@ class KeywordRow(QFrame):
     def finish_edit(self, *, commit: bool = True):
         if not self._editing:
             return
+        self._remove_outside_click_filter()
         if commit:
             raw = self.inline_entry.text().strip()
             self.inline_entry.clear()
@@ -1572,6 +1649,10 @@ class KeywordRow(QFrame):
             self.inline_entry.clear()
         self._editing = False
         set_widget_property(self, "editing", "false")
+        self._render()
+
+    def _expand_overflow(self):
+        self._expanded_overflow = True
         self._render()
 
     def _on_enter(self):
@@ -1587,63 +1668,79 @@ class KeywordRow(QFrame):
             self.tag_layout.takeAt(0)
         for w in self._dynamic_widgets:
             w.hide()
+            w.setParent(None)
             w.deleteLater()
         self._dynamic_widgets = []
         for persistent in (self.empty_label, self.add_hint_btn, self.inline_entry, self.limit_label):
             persistent.hide()
 
     def _render(self):
-        self._clear_layout()
-        if self._editing:
-            for item in self._items:
-                chip = QPushButton(f"{item}  ×", self.tag_container)
-                chip.setProperty("variant", "kw_tag")
-                chip.setFixedHeight(24)
-                chip.setCursor(Qt.PointingHandCursor)
-                chip.clicked.connect(lambda _=False, v=item: self.remove_keyword(v))
-                self.tag_layout.addWidget(chip)
-                chip.show()
-                self._dynamic_widgets.append(chip)
-            if len(self._items) >= self.max_items:
-                self.tag_layout.addWidget(self.limit_label)
-                self.limit_label.show()
-            else:
-                self.tag_layout.addWidget(self.inline_entry)
-                self.inline_entry.show()
-        else:
-            if not self._items:
+        from PySide6.QtCore import QTimer
+        self._rebuilding = True
+        try:
+            self._clear_layout()
+            if not self._items and not self._editing:
                 self.tag_layout.addWidget(self.empty_label)
                 self.empty_label.show()
             else:
-                overflow = len(self._items) > self.max_items
+                overflow = (not self._editing and not self._expanded_overflow and len(self._items) > self.max_items)
                 visible = self._items[: self.max_items - 1] if overflow else self._items
                 for item in visible:
-                    tag = QLabel(item, self.tag_container)
-                    tag.setProperty("role", "kw_tag")
-                    tag.setFixedHeight(24)
-                    tag.setAlignment(Qt.AlignCenter)
-                    self.tag_layout.addWidget(tag)
-                    tag.show()
-                    self._dynamic_widgets.append(tag)
+                    chip = QPushButton(item, self.tag_container)
+                    chip.setProperty("variant", "kw_tag")
+                    chip.setFixedHeight(24)
+                    chip.setEnabled(self._active)
+                    chip.setCursor(Qt.PointingHandCursor if self._active else Qt.ArrowCursor)
+                    chip.setToolTip("点击删除")
+                    chip.clicked.connect(
+                        lambda _=False, v=item: QTimer.singleShot(0, lambda val=v: self.remove_keyword(val))
+                    )
+                    self.tag_layout.addWidget(chip)
+                    chip.show()
+                    self._dynamic_widgets.append(chip)
                 if overflow:
                     extra = len(self._items) - len(visible)
-                    more = QLabel(f"+{extra}", self.tag_container)
-                    more.setProperty("role", "kw_tag")
+                    more = QPushButton(f"+{extra}", self.tag_container)
+                    more.setProperty("variant", "kw_add")
                     more.setFixedHeight(24)
-                    more.setAlignment(Qt.AlignCenter)
+                    more.setCursor(Qt.PointingHandCursor)
                     more.setToolTip("、".join(self._items))
+                    more.clicked.connect(lambda _=False: QTimer.singleShot(0, self._expand_overflow))
                     self.tag_layout.addWidget(more)
                     more.show()
                     self._dynamic_widgets.append(more)
-            if self._hovered and self._active:
-                self.tag_layout.addWidget(self.add_hint_btn)
-                self.add_hint_btn.show()
-        self.tag_container.updateGeometry()
-        self.updateGeometry()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.updateGeometry()
+            if self._active:
+                if len(self._items) >= self.max_items:
+                    if self._editing or self._expanded_overflow:
+                        self.tag_layout.addWidget(self.limit_label)
+                        self.limit_label.show()
+                elif self._editing:
+                    self.tag_layout.addWidget(self.inline_entry)
+                    self.inline_entry.show()
+                else:
+                    self.tag_layout.addWidget(self.add_hint_btn)
+                    self.add_hint_btn.show()
+            self.tag_container.updateGeometry()
+            self.updateGeometry()
+        finally:
+            self._rebuilding = False
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        if self.hasHeightForWidth() and self.width() > 0:
+            return QSize(hint.width(), self.heightForWidth(self.width()))
+        return QSize(hint.width(), 36)
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        if self.hasHeightForWidth() and self.width() > 0:
+            return QSize(hint.width(), self.heightForWidth(self.width()))
+        return QSize(hint.width(), 36)
+
+    def hideEvent(self, event):
+        self._remove_outside_click_filter()
+        super().hideEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self._active:
@@ -1652,27 +1749,18 @@ class KeywordRow(QFrame):
             return
         super().mouseDoubleClickEvent(event)
 
-    def enterEvent(self, event):
-        self._hovered = True
-        if self._active and not self._editing:
-            set_widget_property(self, "hovered", "true")
-            self._render()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        set_widget_property(self, "hovered", "false")
-        if not self._editing:
-            self._render()
-        super().leaveEvent(event)
-
     def eventFilter(self, obj, event):
+        etype = event.type()
+        if self._editing and not self._rebuilding and etype == QEvent.MouseButtonPress:
+            local_pos = self.mapFromGlobal(event.globalPosition().toPoint())
+            if not self.rect().contains(local_pos):
+                self.finish_edit(commit=True)
+                return False
         if obj is self.inline_entry:
-            etype = event.type()
             if etype == QEvent.KeyPress and event.key() == Qt.Key_Escape:
                 self.finish_edit(commit=False)
                 return True
-            if etype == QEvent.FocusOut:
+            if etype == QEvent.FocusOut and not self._rebuilding:
                 from PySide6.QtCore import QTimer
                 QTimer.singleShot(0, self._check_focus_out)
         return super().eventFilter(obj, event)
@@ -1685,7 +1773,7 @@ class KeywordRow(QFrame):
         super().keyPressEvent(event)
 
     def _check_focus_out(self):
-        if not self._editing:
+        if not self._editing or self._rebuilding:
             return
         focus = self.focusWidget()
         if focus is self.inline_entry or (focus is not None and self.isAncestorOf(focus)):
