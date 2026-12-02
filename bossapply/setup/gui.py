@@ -9,14 +9,16 @@ import uuid
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
-    QSizePolicy, QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QProgressBar, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .config import normalize_setup
 from .service import (
     ModelPull, available_model_names, delete_model, download_preview_by_name,
-    inspect_service, model_config, service_scope, start_existing_local_service,
+    has_local_ollama, inspect_service, install_local_ollama_online,
+    install_local_ollama_zip, model_config, service_scope,
+    start_existing_local_service,
 )
 from ..analysis.contracts import AnalysisError
 from ..analysis.desktop import digest
@@ -218,6 +220,9 @@ class SetupPanel(QWidget):
         cb_actions.setContentsMargins(0, 0, 0, 0)
         cb_actions.setSpacing(SPACE_2)
         cb_actions.addStretch(1)
+        self.confirm_alt_btn = make_button("导入 ZIP…", "secondary", height=HEIGHT_CONTROL, on_click=self._import_ollama_zip)
+        self.confirm_alt_btn.hide()
+        cb_actions.addWidget(self.confirm_alt_btn)
         self.confirm_cancel_btn = make_button("取消", "ghost", height=HEIGHT_CONTROL, on_click=self._dismiss_confirm)
         cb_actions.addWidget(self.confirm_cancel_btn)
         self.confirm_ok_btn = make_button("确认", "primary", height=HEIGHT_CONTROL, on_click=self._accept_confirm)
@@ -461,7 +466,10 @@ class SetupPanel(QWidget):
             set_widget_property(self.service_dot, "tone", "danger")
             self.service_status_label.setText("Ollama 未连接")
             set_widget_property(self.service_status_label, "tone", "danger")
-            self.start_local_btn.setVisible(self._is_local_service())
+            local = self._is_local_service()
+            if local:
+                self.start_local_btn.setText("启动服务" if has_local_ollama() else "安装 Ollama")
+            self.start_local_btn.setVisible(local)
         else:
             set_widget_property(self.service_dot, "tone", "neutral")
             self.service_status_label.setText("Ollama 未检测")
@@ -600,9 +608,36 @@ class SetupPanel(QWidget):
     def start_local(self):
         try:
             cfg = self.current()
-            self.launch('start', lambda records: start_existing_local_service(cfg), cfg)
         except ValueError as exc:
             self.show(str(exc), is_error=True)
+            return
+        if has_local_ollama():
+            self.launch('start', lambda records: start_existing_local_service(cfg), cfg)
+            return
+        text = "未检测到本机 Ollama。可自动下载便携版（有代理走官方源，无代理走国内镜像），或导入本地 ollama-windows-amd64.zip。"
+        self._show_confirm('install_ollama', {'cfg': cfg}, text, '在线安装', 'primary', show_alt=True)
+
+    def _import_ollama_zip(self):
+        pending = self._pending_confirm
+        if pending is None or pending[0] != 'install_ollama':
+            return
+        cfg = pending[1]['cfg']
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择 Ollama Windows 便携包", "", "ZIP 压缩包 (*.zip);;所有文件 (*)",
+        )
+        if not selected:
+            return
+        self._dismiss_confirm()
+        events = self.events
+        self.launch(
+            'install_ollama',
+            lambda records: install_local_ollama_zip(
+                cfg, selected,
+                progress_cb=lambda ev: events.put(('progress', '', '', ev)),
+                stopped=self.stopped,
+            ),
+            cfg,
+        )
 
     def launch(self, kind, function, cfg, *, silent=False):
         if self.worker and self.worker.is_alive():
@@ -619,7 +654,7 @@ class SetupPanel(QWidget):
         self.report_key = None
         for control in self.controls:
             control.setEnabled(False)
-        if kind == 'download':
+        if kind in ('download', 'install_ollama'):
             self.download_btn.hide()
             self.delete_btn.hide()
             self.cancel_btn.show()
@@ -664,15 +699,17 @@ class SetupPanel(QWidget):
             if not silent:
                 self.show(str(exc), is_error=True)
 
-    def _show_confirm(self, action: str, payload: dict, text: str, ok_label: str, ok_variant: str):
+    def _show_confirm(self, action: str, payload: dict, text: str, ok_label: str, ok_variant: str, *, show_alt: bool = False):
         self._pending_confirm = (action, payload)
         self.confirm_text.setText(text)
         self.confirm_ok_btn.setText(ok_label)
         set_widget_property(self.confirm_ok_btn, "variant", ok_variant)
+        self.confirm_alt_btn.setVisible(show_alt)
         self.confirm_box.show()
 
     def _dismiss_confirm(self):
         self._pending_confirm = None
+        self.confirm_alt_btn.hide()
         self.confirm_box.hide()
 
     def _accept_confirm(self):
@@ -686,6 +723,18 @@ class SetupPanel(QWidget):
         elif action == 'delete':
             cfg = payload['cfg']
             self.launch('delete', lambda records: delete_model(cfg), cfg)
+        elif action == 'install_ollama':
+            cfg = payload['cfg']
+            events = self.events
+            self.launch(
+                'install_ollama',
+                lambda records: install_local_ollama_online(
+                    cfg,
+                    progress_cb=lambda ev: events.put(('progress', '', '', ev)),
+                    stopped=self.stopped,
+                ),
+                cfg,
+            )
 
     def download(self):
         try:
@@ -801,7 +850,7 @@ class SetupPanel(QWidget):
                     self._update_install_indicator()
                     self.show('设置已变化，旧结果已丢弃')
                 elif status == 'error':
-                    if kind in ('models', 'start'):
+                    if kind in ('models', 'start', 'install_ollama'):
                         self.service_connected = False
                         self._update_service_indicator()
                     self._update_install_indicator()
@@ -814,14 +863,14 @@ class SetupPanel(QWidget):
                     self._update_service_indicator()
                     self._update_install_indicator()
                     self.show('模型已卸载')
-                elif kind in ('models', 'start'):
+                elif kind in ('models', 'start', 'install_ollama'):
                     self.installed_models = value
                     self.service_connected = True
                     self._auto_mount_installed_model(value)
                     self.render_models()
                     self._update_service_indicator()
                     self._update_install_indicator()
-                    self.show('已连接 Ollama 服务')
+                    self.show('Ollama 已安装并启动' if kind == 'install_ollama' else '已连接 Ollama 服务')
                 else:
                     self.report, self.report_key = value, key
                     svc = value.get('service') or {}

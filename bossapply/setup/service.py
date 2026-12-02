@@ -2,12 +2,18 @@
 from dataclasses import asdict
 import http.client
 import json
+import os
+from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from urllib.parse import urlsplit
+import zipfile
 
 from .catalog import candidate, estimate_resources
 from .config import normalize_setup
@@ -66,28 +72,216 @@ def delete_model(config):
     return available_model_names(config)
 
 
+OLLAMA_GITHUB_URL = 'https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip'
+OLLAMA_MIRROR_URLS = (
+    'https://gh-proxy.com/' + OLLAMA_GITHUB_URL,
+    'https://ghfast.top/' + OLLAMA_GITHUB_URL,
+)
+
+
+def _portable_ollama_exe() -> Path | None:
+    root = portable_root()
+    layout_path = root / 'layout.json'
+    if layout_path.is_file():
+        try:
+            data = json.loads(layout_path.read_text(encoding='utf-8-sig'))
+            rel = data.get('runtime')
+            if isinstance(rel, str) and rel.strip():
+                candidate_exe = (root / rel).resolve()
+                if candidate_exe.is_file():
+                    return candidate_exe
+        except (OSError, ValueError):
+            pass
+    ollama_dir = root / 'Ollama'
+    if ollama_dir.is_dir():
+        for exe in ollama_dir.rglob('ollama.exe'):
+            if exe.is_file():
+                return exe
+    return None
+
+
+def _system_ollama_exe() -> Path | None:
+    found = shutil.which('ollama')
+    if found:
+        return Path(found).resolve()
+    if sys.platform == 'win32':
+        local_app = os.environ.get('LOCALAPPDATA')
+        if local_app:
+            candidate_exe = Path(local_app) / 'Programs' / 'Ollama' / 'ollama.exe'
+            if candidate_exe.is_file():
+                return candidate_exe
+    return None
+
+
+def has_local_ollama() -> bool:
+    return _portable_ollama_exe() is not None or _system_ollama_exe() is not None
+
+
+def _has_system_proxy() -> bool:
+    proxies = urllib.request.getproxies()
+    return bool(proxies.get('https') or proxies.get('http') or proxies.get('all'))
+
+
+def ollama_download_urls() -> list[str]:
+    if _has_system_proxy():
+        return [OLLAMA_GITHUB_URL, *OLLAMA_MIRROR_URLS]
+    return [*OLLAMA_MIRROR_URLS, OLLAMA_GITHUB_URL]
+
+
+def _extract_ollama_zip(zip_path: Path, *, progress_cb=None, stopped=None) -> Path:
+    zip_file = Path(zip_path)
+    if not zip_file.is_file():
+        raise ValueError(f'找不到安装包：{zip_file}')
+    root = portable_root()
+    ollama_dir = root / 'Ollama'
+    models_dir = root / 'OllamaModels'
+    target_dir = ollama_dir / 'runtime'
+    staging_dir = ollama_dir / 'runtime.staging'
+    ollama_dir.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        with zipfile.ZipFile(zip_file, 'r') as zf:
+            members = zf.infolist()
+            exe_rel = None
+            for info in members:
+                name = info.filename.replace('\\', '/')
+                if name.startswith('/') or '..' in Path(name).parts:
+                    raise ValueError('安装包包含非法路径，已拒绝解压')
+                if name.lower().endswith('/ollama.exe') or name.lower() == 'ollama.exe':
+                    exe_rel = name
+            if not exe_rel:
+                raise ValueError('所选 ZIP 中未找到 ollama.exe，请确认是官方 Windows 便携包')
+            total = len(members) or 1
+            for idx, info in enumerate(members, 1):
+                if stopped is not None and stopped.is_set():
+                    raise RuntimeError('已取消安装')
+                zf.extract(info, staging_dir)
+                if progress_cb is not None:
+                    progress_cb({'completed': idx, 'total': total, 'stage': 'extract'})
+    except zipfile.BadZipFile as exc:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise ValueError('所选文件不是有效的 ZIP 压缩包') from exc
+    except Exception:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    if target_dir.exists():
+        shutil.rmtree(target_dir, ignore_errors=True)
+    staging_dir.rename(target_dir)
+    installed_exe = (target_dir / exe_rel).resolve()
+    rel_runtime = installed_exe.relative_to(root.resolve()).as_posix()
+    layout = {'runtime': rel_runtime, 'models': 'OllamaModels', 'host': '127.0.0.1:11434'}
+    (root / 'layout.json').write_text(json.dumps(layout, ensure_ascii=False, indent=2), encoding='utf-8')
+    return installed_exe
+
+
+def install_local_ollama_zip(config, zip_path, *, progress_cb=None, stopped=None):
+    """Extract a user-supplied ollama-windows-amd64.zip into local-ai/Ollama and start it."""
+    _extract_ollama_zip(Path(zip_path), progress_cb=progress_cb, stopped=stopped)
+    return start_existing_local_service(config)
+
+
+def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
+    """Download ollama-windows-amd64.zip (proxy->official, no-proxy->mirror), extract, and start."""
+    root = portable_root()
+    ollama_dir = root / 'Ollama'
+    ollama_dir.mkdir(parents=True, exist_ok=True)
+    part_path = ollama_dir / 'ollama-windows-amd64.zip.part'
+    zip_path = ollama_dir / 'ollama-windows-amd64.zip'
+
+    urls = ollama_download_urls()
+    last_error = None
+    downloaded_ok = False
+    for url in urls:
+        if stopped is not None and stopped.is_set():
+            raise RuntimeError('已取消下载')
+        if part_path.exists():
+            part_path.unlink(missing_ok=True)
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'BossApply/1.0'})
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                total_hdr = resp.headers.get('Content-Length')
+                total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+                completed = 0
+                with open(part_path, 'wb') as out:
+                    while True:
+                        if stopped is not None and stopped.is_set():
+                            raise RuntimeError('已取消下载')
+                        chunk = resp.read(262144)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        completed += len(chunk)
+                        if progress_cb is not None and total > 0:
+                            progress_cb({'completed': completed, 'total': total, 'stage': 'download'})
+            if part_path.stat().st_size < 1_000_000:
+                raise RuntimeError('下载文件不完整，尝试下一个镜像源')
+            if zip_path.exists():
+                zip_path.unlink(missing_ok=True)
+            part_path.rename(zip_path)
+            downloaded_ok = True
+            break
+        except (urllib.error.URLError, OSError, RuntimeError) as exc:
+            part_path.unlink(missing_ok=True)
+            if stopped is not None and stopped.is_set():
+                raise RuntimeError('已取消下载') from exc
+            last_error = exc
+
+    if not downloaded_ok:
+        raise RuntimeError(f'下载 Ollama 失败，可手动下载后使用「导入 ZIP…」：{last_error}')
+
+    try:
+        _extract_ollama_zip(zip_path, progress_cb=progress_cb, stopped=stopped)
+    finally:
+        zip_path.unlink(missing_ok=True)
+    return start_existing_local_service(config)
+
+
 def start_existing_local_service(config):
-    """User-triggered launcher for the already-deployed portable runtime only."""
+    """User-triggered launcher for portable or system-installed local Ollama."""
     options = model_config(config)
     url = urlsplit(options.base_url)
     if (service_scope(options.base_url, config.get('setup', {}).get('service_location', 'auto')) != 'local'
             or url.scheme != 'http' or (url.port or 11434) != 11434 or url.path.rstrip('/')):
-        raise ValueError('此按钮只启动这台电脑的默认 Ollama；远程或自定义服务请在高级设置中连接')
+        raise ValueError('此按钮只启动这台电脑的默认 Ollama；远程或自定义服务请在高级参数中连接')
+
+    portable_exe = _portable_ollama_exe()
     script = portable_root() / 'Ollama/Start-Ollama.ps1'
-    if sys.platform != 'win32' or not script.is_file():
-        raise ValueError('未找到已部署的本机运行时。请先安装 Ollama，或在高级设置中连接已有服务；不会自动下载')
-    result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
-                            capture_output=True, text=True, timeout=20,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if result.returncode:
-        raise ValueError('本机服务未能启动，请检查端口或 local-ai/Ollama/logs；未下载模型')
-    for attempt in range(3):
+    if sys.platform == 'win32' and script.is_file() and (portable_exe is not None or _system_ollama_exe() is None):
+        result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
+                                capture_output=True, text=True, timeout=20,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if result.returncode:
+            raise ValueError('本机服务未能启动，请检查端口或 local-ai/Ollama/logs；未下载模型')
+    else:
+        exe = portable_exe or _system_ollama_exe()
+        if exe is None:
+            raise ValueError('未找到本机 Ollama，请点击「安装 Ollama」在线安装或导入 ZIP')
+        env = os.environ.copy()
+        env['OLLAMA_HOST'] = '127.0.0.1:11434'
+        if portable_exe is not None:
+            models_dir = portable_root() / 'OllamaModels'
+            models_dir.mkdir(parents=True, exist_ok=True)
+            env['OLLAMA_MODELS'] = str(models_dir)
+        subprocess.Popen(
+            [str(exe), 'serve'],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+
+    for attempt in range(15):
         try:
             return available_model_names(config)
         except AnalysisError:
-            if attempt == 2:
+            if attempt == 14:
                 raise
-            time.sleep(.2)
+            time.sleep(.3)
 
 
 def read_residency(analyzer):
