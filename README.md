@@ -13,7 +13,7 @@
 
 1. 从 [Releases](https://github.com/New1ine/BossApply/releases) 下载 `BossApply-Windows.zip` 并解压。
 2. 运行 `BossApply.exe`，通过 USB 或 Wi-Fi 调试连接手机后即可使用。
-3. 升级版本时，将旧目录的 `local-ai/` 复制到新目录同级即可复用已下载的 Ollama 和模型。
+3. 升级版本时，将旧目录的 `local-ai/` 复制到新目录同级即可复用已下载的 Ollama 和模型（详见 [local-ai/README.md](local-ai/README.md)）。
 
 ## 从源码运行
 
@@ -27,13 +27,6 @@ python gui.py
 ```
 
 Windows 打包：`.\scripts\build_windows.bat`
-
-## 更多文档
-
-- [使用方式与评分说明](docs/job-only-usage.md)
-- [AI 自动投递说明](docs/ai-delivery.md)
-- [模型引导与排错](docs/model-setup.md)
-- [本地便携版 Ollama 说明](local-ai/README.md)
 
 ## 免责声明与协议
 
