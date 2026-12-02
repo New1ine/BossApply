@@ -75,7 +75,6 @@ python.exe -I -m PyInstaller --noconfirm --clean --noupx %PYI_MODE% --windowed -
     --exclude-module PySide6.QtQuick ^
     --exclude-module PySide6.QtQuickWidgets ^
     --exclude-module PySide6.QtSql ^
-    --exclude-module PySide6.QtSvg ^
     --exclude-module PySide6.QtOpenGL ^
     --exclude-module PySide6.QtOpenGLWidgets ^
     --exclude-module PySide6.QtPrintSupport ^
@@ -88,6 +87,7 @@ python.exe -I -m PyInstaller --noconfirm --clean --noupx %PYI_MODE% --windowed -
     --add-binary "%ADB_SOURCE%\AdbWinUsbApi.dll:platform-tools" ^
     --add-data "build\scroll-gesture-bundle\ScrollGesture.jar:android-probe" ^
     --add-data "bossapply\analysis\ai_prompts.json:bossapply/analysis" ^
+    --add-data "bossapply\assets\check.svg:bossapply/assets" ^
     %ADB_NOTICE% %UI_PROBE% gui.py
 if errorlevel 1 exit /b 1
 if not exist "dist\." mkdir "dist"

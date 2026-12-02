@@ -1,19 +1,16 @@
-"""PySide6 embedded AI model & service panel, plus standalone SetupDialog wrapper.
+"""PySide6 embedded AI model & service section for the Settings drawer.
 Workers do I/O; Qt main thread only renders queued results.
 """
 import copy
-import json
-import os
 from pathlib import Path
 import queue
-import sys
 import threading
 import uuid
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QProgressBar, QScrollArea, QVBoxLayout, QWidget,
+    QComboBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .config import normalize_setup
@@ -23,18 +20,18 @@ from .service import (
 )
 from ..analysis.contracts import AnalysisError
 from ..analysis.desktop import digest
-from ..analysis.prompts import default_ai_prompts, user_prompts_path
 from ..analysis.settings import normalize_analysis
 from ..app_log import log_error, log_info
 from ..diagnostics import Records
 from ..theme import (
-    DANGER, MUTED, SUCCESS_TEXT, StatusBadge, make_button, make_card, make_divider,
+    HEIGHT_CONTROL, SPACE_1, SPACE_2, SPACE_3, make_button,
+    set_widget_property,
 )
 
+# 4 curated tiers shown in fixed order; other installed/custom models appear at the tail.
 THINK_TO_LABEL = {False: '关闭', True: '开启', None: '模型默认'}
 LABEL_TO_THINK = {v: k for k, v in THINK_TO_LABEL.items()}
 
-# 4 curated tiers shown in fixed order; other installed/custom models appear at the tail.
 CURATED_MODELS = (
     ('qwen3:1.7b-q4_K_M', '极速', '1.3 GB'),
     ('qwen3:4b-instruct-2507-q4_K_M', '均衡', '2.3 GB'),
@@ -101,7 +98,7 @@ def report_text(report):
 
 
 class SetupPanel(QWidget):
-    """Compact AI model & service settings card embedded in the Settings page."""
+    """Flat AI model & Ollama service section embedded inside the Settings drawer."""
 
     def __init__(self, parent, config, records_root, runtime, on_apply, *,
                  on_model_display_change=None, on_change=None, on_service_status=None):
@@ -130,209 +127,199 @@ class SetupPanel(QWidget):
         self._last_message = ''
         self._user_picked_model = False
         self._external_locked = False
+        self._pending_confirm: tuple[str, dict] | None = None
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        # Preserved config values (no advanced UI fields, still read/written cleanly)
+        self._analysis_state = copy.deepcopy(config['analysis'])
+        self._setup_state = copy.deepcopy(config['setup'])
+        self._service_address = str(self._analysis_state.get('base_url', '')).strip()
+        self._model_name = str(self._analysis_state.get('model', '')).strip()
 
-        # --- Card: AI 模型 ---
-        model_card = make_card(self)
-        outer.addWidget(model_card)
-        card_layout = QVBoxLayout(model_card)
-        card_layout.setContentsMargins(18, 14, 18, 14)
-        card_layout.setSpacing(10)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(SPACE_3)
 
-        # Row 1: Title + Ollama service status + Start local button
+        # Row 1: Section title + Ollama status dot/text + optional Start local button
         top = QHBoxLayout()
-        top.setSpacing(8)
-        title = QLabel("AI 模型")
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(SPACE_2)
+        title = QLabel("AI 模型", self)
         title.setProperty("role", "title")
         top.addWidget(title)
         top.addStretch(1)
 
-        self.service_dot = QLabel("●")
-        self.service_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+        self.service_dot = QLabel("●", self)
+        self.service_dot.setProperty("role", "status_dot")
+        self.service_dot.setProperty("tone", "neutral")
         top.addWidget(self.service_dot)
-        self.service_status_label = QLabel("Ollama 未检测")
-        self.service_status_label.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+
+        self.service_status_label = QLabel("Ollama 未检测", self)
+        self.service_status_label.setProperty("role", "status_text")
+        self.service_status_label.setProperty("tone", "neutral")
         top.addWidget(self.service_status_label)
 
-        self.start_local_btn = make_button("启动服务", "secondary", height=26, width=78, on_click=self.start_local)
+        self.start_local_btn = make_button("启动服务", "secondary", height=HEIGHT_CONTROL, on_click=self.start_local)
         self.start_local_btn.hide()
         top.addWidget(self.start_local_btn)
         self.controls.append(self.start_local_btn)
-        card_layout.addLayout(top)
+        root.addLayout(top)
 
-        # Row 2: Model dropdown + status badge + Download / Uninstall / Cancel
+        # Row 2: Model dropdown + status dot/text + Download / Uninstall / Cancel
         model_row = QHBoxLayout()
-        model_row.setSpacing(8)
-        self.model_menu = QComboBox()
-        self.model_menu.setFixedHeight(34)
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.setSpacing(SPACE_2)
+
+        self.model_menu = QComboBox(self)
+        self.model_menu.setFixedHeight(HEIGHT_CONTROL)
+        self.model_menu.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.model_menu.setMinimumContentsLength(10)
+        self.model_menu.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.model_menu.currentTextChanged.connect(self._select_model)
         model_row.addWidget(self.model_menu, 1)
         self.controls.append(self.model_menu)
 
-        self.install_badge = StatusBadge("待检测", "neutral")
-        self.install_badge.setFixedHeight(28)
-        model_row.addWidget(self.install_badge)
+        self.install_dot = QLabel("●", self)
+        self.install_dot.setProperty("role", "status_dot")
+        self.install_dot.setProperty("tone", "neutral")
+        model_row.addWidget(self.install_dot)
 
-        self.download_btn = make_button("下载", "primary", height=32, width=68, on_click=self.download)
+        self.install_label = QLabel("待检测", self)
+        self.install_label.setProperty("role", "status_text")
+        self.install_label.setProperty("tone", "neutral")
+        model_row.addWidget(self.install_label)
+
+        self.download_btn = make_button("下载", "primary", height=HEIGHT_CONTROL, on_click=self.download)
         self.download_btn.hide()
         model_row.addWidget(self.download_btn)
         self.controls.append(self.download_btn)
 
-        self.delete_btn = make_button("卸载", "danger", height=32, width=68, on_click=self.uninstall_model)
+        self.delete_btn = make_button("卸载", "danger_text", height=HEIGHT_CONTROL, on_click=self.uninstall_model)
         self.delete_btn.hide()
         model_row.addWidget(self.delete_btn)
         self.controls.append(self.delete_btn)
 
-        self.cancel_btn = make_button("取消", "danger", height=32, width=68, on_click=self.cancel)
+        self.cancel_btn = make_button("取消", "ghost", height=HEIGHT_CONTROL, on_click=self.cancel)
         self.cancel_btn.hide()
         model_row.addWidget(self.cancel_btn)
-        card_layout.addLayout(model_row)
+        root.addLayout(model_row)
+
+        # Inline confirmation strip (replaces QMessageBox for download / uninstall)
+        self.confirm_box = QFrame(self)
+        self.confirm_box.setObjectName("InlineConfirm")
+        cb_layout = QVBoxLayout(self.confirm_box)
+        cb_layout.setContentsMargins(SPACE_3, SPACE_2, SPACE_3, SPACE_2)
+        cb_layout.setSpacing(SPACE_2)
+        self.confirm_text = QLabel("", self.confirm_box)
+        self.confirm_text.setProperty("role", "muted")
+        self.confirm_text.setWordWrap(True)
+        cb_layout.addWidget(self.confirm_text)
+
+        cb_actions = QHBoxLayout()
+        cb_actions.setContentsMargins(0, 0, 0, 0)
+        cb_actions.setSpacing(SPACE_2)
+        cb_actions.addStretch(1)
+        self.confirm_cancel_btn = make_button("取消", "ghost", height=HEIGHT_CONTROL, on_click=self._dismiss_confirm)
+        cb_actions.addWidget(self.confirm_cancel_btn)
+        self.confirm_ok_btn = make_button("确认", "primary", height=HEIGHT_CONTROL, on_click=self._accept_confirm)
+        cb_actions.addWidget(self.confirm_ok_btn)
+        cb_layout.addLayout(cb_actions)
+        self.confirm_box.hide()
+        root.addWidget(self.confirm_box)
 
         # Download progress row (hidden unless downloading)
-        self.progress_row = QWidget()
+        self.progress_row = QWidget(self)
         prog_layout = QHBoxLayout(self.progress_row)
         prog_layout.setContentsMargins(0, 0, 0, 0)
-        prog_layout.setSpacing(8)
-        self.download_bar = QProgressBar()
+        prog_layout.setSpacing(SPACE_2)
+        self.download_bar = QProgressBar(self.progress_row)
         self.download_bar.setRange(0, 100)
         self.download_bar.setValue(0)
         self.download_bar.setTextVisible(False)
         prog_layout.addWidget(self.download_bar, 1)
-        self.download_pct = QLabel("0%")
+        self.download_pct = QLabel("0%", self.progress_row)
         self.download_pct.setFixedWidth(40)
         self.download_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.download_pct.setProperty("role", "muted")
         prog_layout.addWidget(self.download_pct)
         self.progress_row.hide()
-        card_layout.addWidget(self.progress_row)
+        root.addWidget(self.progress_row)
 
-        # Single-line red error label (hidden unless error)
-        self.error_label = QLabel("")
-        self.error_label.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
+        # Inline red error label (hidden unless error)
+        self.error_label = QLabel("", self)
+        self.error_label.setProperty("role", "error")
         self.error_label.setWordWrap(True)
         self.error_label.hide()
-        card_layout.addWidget(self.error_label)
+        root.addWidget(self.error_label)
 
-        # Row 3: Prompt customization + Advanced toggle
-        footer = QHBoxLayout()
-        footer.setSpacing(8)
-        self.prompt_btn = make_button("编辑提示词", "secondary", height=28, width=88, on_click=self.open_prompts_file)
-        footer.addWidget(self.prompt_btn)
-        self.controls.append(self.prompt_btn)
-
-        self.prompt_badge = StatusBadge("已自定义", "accent")
-        self.prompt_badge.setFixedHeight(24)
-        self.prompt_badge.hide()
-        footer.addWidget(self.prompt_badge)
-
-        self.prompt_reset_btn = make_button("恢复默认", "neutral", height=28, width=74, on_click=self.reset_prompts_file)
-        self.prompt_reset_btn.hide()
-        footer.addWidget(self.prompt_reset_btn)
-        self.controls.append(self.prompt_reset_btn)
-
-        footer.addStretch(1)
+        # Collapsible 5-item advanced parameters (collapsed by default)
         self.advanced_open = False
-        self.advanced_button = make_button("高级参数  ▸", "ghost", height=28, on_click=self.toggle_advanced)
-        footer.addWidget(self.advanced_button)
-        card_layout.addLayout(footer)
-        self._refresh_prompt_badge()
+        self.advanced_button = make_button("高级参数 ▸", "ghost", height=HEIGHT_CONTROL, on_click=self.toggle_advanced)
+        root.addWidget(self.advanced_button, 0, Qt.AlignLeft)
 
-        # --- Collapsible Advanced Parameters ---
-        self.advanced = QWidget()
+        self.advanced = QWidget(self)
         adv_layout = QVBoxLayout(self.advanced)
-        adv_layout.setContentsMargins(0, 4, 0, 0)
-        adv_layout.setSpacing(8)
-        adv_layout.addWidget(make_divider())
+        adv_layout.setContentsMargins(0, 0, 0, 0)
+        adv_layout.setSpacing(SPACE_2)
 
         self.fields: dict[str, QLineEdit] = {}
-        self._check_limit_value = str(config['analysis']['check_limit'])
-
         for key, label, placeholder in (
-            ('model', '模型名', '如 qwen2.5:7b-instruct-q4_K_M'),
             ('base_url', '服务地址', 'http://127.0.0.1:11434'),
+            ('model', '模型名', '如 qwen2.5:7b-instruct-q4_K_M'),
         ):
             row = QHBoxLayout()
-            row.setSpacing(8)
-            lbl = QLabel(label)
-            lbl.setFixedWidth(84)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(SPACE_2)
+            lbl = QLabel(label, self.advanced)
+            lbl.setFixedWidth(68)
             lbl.setProperty("role", "muted")
             row.addWidget(lbl)
-            edit = QLineEdit(str(config['analysis'][key]))
+            edit = QLineEdit(str(self._analysis_state.get(key, '')), self.advanced)
             edit.setPlaceholderText(placeholder)
-            edit.setFixedHeight(30)
+            edit.setFixedHeight(HEIGHT_CONTROL)
             row.addWidget(edit, 1)
             adv_layout.addLayout(row)
             self.fields[key] = edit
             self.controls.append(edit)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
-        for idx, (key, label) in enumerate((
-            ('timeout', '超时（秒）'), ('num_ctx', '上下文长度'),
-            ('num_predict', '最大输出'), ('estimated_concurrency', '并发数'),
-        )):
-            raw = config['setup'][key] if key == 'estimated_concurrency' else config['analysis'][key]
-            cell = QHBoxLayout()
-            cell.setSpacing(8)
-            lbl = QLabel(label)
-            lbl.setFixedWidth(84)
+        num_row = QHBoxLayout()
+        num_row.setContentsMargins(0, 0, 0, 0)
+        num_row.setSpacing(SPACE_2)
+        for key, label in (('num_ctx', '上下文'), ('timeout', '超时(秒)')):
+            lbl = QLabel(label, self.advanced)
+            lbl.setFixedWidth(68 if key == 'num_ctx' else 56)
             lbl.setProperty("role", "muted")
-            cell.addWidget(lbl)
-            edit = QLineEdit(str(raw))
-            edit.setFixedHeight(30)
-            cell.addWidget(edit, 1)
-            grid.addLayout(cell, idx // 2, idx % 2)
+            num_row.addWidget(lbl)
+            edit = QLineEdit(str(self._analysis_state.get(key, '')), self.advanced)
+            edit.setFixedHeight(HEIGHT_CONTROL)
+            num_row.addWidget(edit, 1)
             self.fields[key] = edit
             self.controls.append(edit)
-        adv_layout.addLayout(grid)
+        adv_layout.addLayout(num_row)
 
-        opt_row = QHBoxLayout()
-        opt_row.setSpacing(10)
-        loc_lbl = QLabel("服务位置")
-        loc_lbl.setProperty("role", "muted")
-        opt_row.addWidget(loc_lbl)
-        self.location = QComboBox()
-        self.location.addItems(['本机', '远程'])
-        self.location.setFixedSize(84, 30)
-        self.location.setCurrentText('远程' if service_scope(
-            config['analysis']['base_url'], config['setup']['service_location']) == 'remote' else '本机')
-        opt_row.addWidget(self.location)
-        self.controls.append(self.location)
-
-        think_lbl = QLabel("思考模式")
+        think_row = QHBoxLayout()
+        think_row.setContentsMargins(0, 0, 0, 0)
+        think_row.setSpacing(SPACE_2)
+        think_lbl = QLabel("思考模式", self.advanced)
+        think_lbl.setFixedWidth(68)
         think_lbl.setProperty("role", "muted")
-        opt_row.addWidget(think_lbl)
-        self.think = QComboBox()
+        think_row.addWidget(think_lbl)
+        self.think = QComboBox(self.advanced)
         self.think.addItems(['关闭', '开启', '模型默认'])
-        self.think.setFixedSize(96, 30)
-        self.think.setCurrentText(THINK_TO_LABEL[config['analysis']['think']])
-        opt_row.addWidget(self.think)
+        self.think.setFixedSize(112, HEIGHT_CONTROL)
+        self.think.setCurrentText(THINK_TO_LABEL.get(self._analysis_state.get('think'), '关闭'))
+        think_row.addWidget(self.think)
+        think_row.addStretch(1)
         self.controls.append(self.think)
-
-        self.override = QCheckBox("资源不足仍运行")
-        self.override.setChecked(bool(config['setup']['manual_override']))
-        opt_row.addWidget(self.override)
-        self.controls.append(self.override)
-        opt_row.addStretch(1)
-        adv_layout.addLayout(opt_row)
+        adv_layout.addLayout(think_row)
 
         self.advanced.hide()
-        card_layout.addWidget(self.advanced)
+        root.addWidget(self.advanced)
 
-        # Wire signals
-        self._service_address = self.fields['base_url'].text().strip()
-        self._model_name = self.fields['model'].text().strip()
-        self.fields['base_url'].textChanged.connect(self._service_changed)
-        self.fields['model'].textChanged.connect(self._model_changed)
-        for key in ('timeout', 'num_ctx', 'num_predict', 'estimated_concurrency'):
-            self.fields[key].textChanged.connect(self._param_changed)
-        self.location.currentTextChanged.connect(self._param_changed)
-        self.think.currentTextChanged.connect(self._param_changed)
-        self.override.toggled.connect(self._param_changed)
+        self.fields['base_url'].textChanged.connect(self._on_base_url_edit)
+        self.fields['model'].textChanged.connect(self._on_model_edit)
+        self.fields['num_ctx'].textChanged.connect(self._on_param_edit)
+        self.fields['timeout'].textChanged.connect(self._on_param_edit)
+        self.think.currentTextChanged.connect(self._on_param_edit)
 
         self._auto_inspect_timer = QTimer(self)
         self._auto_inspect_timer.setSingleShot(True)
@@ -343,20 +330,63 @@ class SetupPanel(QWidget):
         self._poll_timer.start(80)
 
         self.render_models()
-        self._update_install_badge()
+        self._update_install_indicator()
 
     def model_text(self) -> str:
-        return self.fields['model'].text().strip()
+        return self._model_name
+
+    def toggle_advanced(self):
+        self.advanced_open = not self.advanced_open
+        self.advanced.setVisible(self.advanced_open)
+        self.advanced_button.setText("高级参数 ▾" if self.advanced_open else "高级参数 ▸")
+
+    def _on_base_url_edit(self, text: str):
+        if self._suspend_signals:
+            return
+        self.set_base_url(text)
+
+    def _on_model_edit(self, text: str):
+        if self._suspend_signals:
+            return
+        self.choose(text)
+
+    def _on_param_edit(self, *_):
+        if self._suspend_signals:
+            return
+        self._analysis_state['num_ctx'] = self.fields['num_ctx'].text().strip()
+        self._analysis_state['timeout'] = self.fields['timeout'].text().strip()
+        self._analysis_state['think'] = LABEL_TO_THINK[self.think.currentText()]
+        self._notify_change()
+        self._schedule_auto_inspect()
+
+    def set_base_url(self, url: str):
+        address = str(url or '').strip()
+        if address == self._service_address:
+            return
+        self._service_address = address
+        self._analysis_state['base_url'] = address
+        if self.fields['base_url'].text().strip() != address:
+            self._suspend_signals = True
+            try:
+                self.fields['base_url'].setText(address)
+            finally:
+                self._suspend_signals = False
+        self.installed_models = None
+        self.service_connected = None
+        self.report = self.report_key = self.trial_context = None
+        self._apply_when_ready = False
+        self._dismiss_confirm()
+        self.render_models()
+        self._update_service_indicator()
+        self._update_install_indicator()
+        if self.on_model_display_change is not None:
+            self.on_model_display_change()
+        self._notify_change()
+        self._schedule_auto_inspect()
 
     def _notify_change(self, *_):
         if not self._suspend_signals and self.on_change is not None:
             self.on_change()
-
-    def _param_changed(self, *_):
-        if self._suspend_signals:
-            return
-        self._notify_change()
-        self._schedule_auto_inspect()
 
     def _schedule_auto_inspect(self):
         if self.closing or self._suspend_signals:
@@ -369,79 +399,34 @@ class SetupPanel(QWidget):
         if self.service_connected is not None:
             self.inspect(apply=True, silent=True)
 
-    def _refresh_prompt_badge(self):
-        custom = user_prompts_path().is_file()
-        self.prompt_badge.setVisible(custom)
-        self.prompt_reset_btn.setVisible(custom)
-
-    def open_prompts_file(self):
-        if self._external_locked:
-            return
-        target = user_prompts_path()
-        try:
-            if not target.is_file():
-                defaults = default_ai_prompts()
-                payload = {
-                    'schema_version': 1,
-                    'list_screen': defaults['list_screen'],
-                    'jd_score': defaults['jd_score'],
-                }
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-            self._refresh_prompt_badge()
-            if sys.platform == 'win32':
-                os.startfile(str(target))
-            else:
-                QMessageBox.information(self.window(), '提示词文件', str(target))
-        except OSError as exc:
-            self.show(f'无法打开提示词文件：{exc}', is_error=True)
-
-    def reset_prompts_file(self):
-        if self._external_locked:
-            return
-        target = user_prompts_path()
-        try:
-            if target.is_file():
-                target.unlink()
-            self._refresh_prompt_badge()
-            self._clear_error()
-        except OSError as exc:
-            self.show(f'恢复默认失败：{exc}', is_error=True)
-
     def sync_config(self, config):
         self.config = copy.deepcopy(config)
 
     def export_settings(self, cfg):
-        for key in ('base_url', 'model', 'timeout', 'num_ctx', 'num_predict'):
-            cfg['analysis'][key] = self.fields[key].text().strip()
-        cfg['analysis']['check_limit'] = self._check_limit_value
+        cfg['analysis'].update(copy.deepcopy(self._analysis_state))
+        cfg['analysis']['model'] = self._model_name
+        cfg['analysis']['base_url'] = self._service_address
+        cfg['analysis']['num_ctx'] = self.fields['num_ctx'].text().strip()
+        cfg['analysis']['timeout'] = self.fields['timeout'].text().strip()
         cfg['analysis']['think'] = LABEL_TO_THINK[self.think.currentText()]
-        cfg['setup']['service_location'] = 'local' if self.location.currentText() == '本机' else 'remote'
-        cfg['setup']['manual_override'] = bool(self.override.isChecked())
-        raw_concurrency = self.fields['estimated_concurrency'].text().strip()
-        try:
-            cfg['setup']['estimated_concurrency'] = int(raw_concurrency)
-        except ValueError as exc:
-            raise ValueError('并发数必须是整数') from exc
+        cfg['setup'].update(copy.deepcopy(self._setup_state))
 
     def load_settings(self, cfg):
         self._suspend_signals = True
         try:
             self.config = copy.deepcopy(cfg)
-            for key in ('base_url', 'model', 'timeout', 'num_ctx', 'num_predict'):
+            self._analysis_state = copy.deepcopy(cfg['analysis'])
+            self._setup_state = copy.deepcopy(cfg['setup'])
+            self._service_address = str(cfg['analysis']['base_url']).strip()
+            self._model_name = str(cfg['analysis']['model']).strip()
+            for key in ('base_url', 'model', 'num_ctx', 'timeout'):
                 self.fields[key].setText(str(cfg['analysis'][key]))
-            self._check_limit_value = str(cfg['analysis']['check_limit'])
-            self.fields['estimated_concurrency'].setText(str(cfg['setup']['estimated_concurrency']))
-            self.think.setCurrentText(THINK_TO_LABEL[cfg['analysis']['think']])
-            self.location.setCurrentText('远程' if service_scope(
-                cfg['analysis']['base_url'], cfg['setup']['service_location']) == 'remote' else '本机')
-            self.override.setChecked(bool(cfg['setup']['manual_override']))
-            self._service_address = self.fields['base_url'].text().strip()
-            self._model_name = self.fields['model'].text().strip()
+            self.think.setCurrentText(THINK_TO_LABEL.get(cfg['analysis']['think'], '关闭'))
         finally:
             self._suspend_signals = False
+        self._dismiss_confirm()
         self.render_models()
-        self._update_install_badge()
+        self._update_install_indicator()
 
     def _clear_error(self):
         self.error_label.setText("")
@@ -457,35 +442,48 @@ class SetupPanel(QWidget):
             log_info("%s", detail or text)
             self._clear_error()
 
+    def _is_local_service(self) -> bool:
+        try:
+            return service_scope(
+                self._service_address,
+                self._setup_state.get('service_location', 'auto'),
+            ) == 'local'
+        except ValueError:
+            return False
+
     def _update_service_indicator(self):
         if self.service_connected is True:
-            self.service_dot.setStyleSheet(f"color: {SUCCESS_TEXT}; font-size: 11px;")
+            set_widget_property(self.service_dot, "tone", "success")
             self.service_status_label.setText("Ollama 已连接")
-            self.service_status_label.setStyleSheet(f"color: {SUCCESS_TEXT}; font-size: 12px;")
+            set_widget_property(self.service_status_label, "tone", "success")
             self.start_local_btn.hide()
         elif self.service_connected is False:
-            self.service_dot.setStyleSheet(f"color: {DANGER}; font-size: 11px;")
+            set_widget_property(self.service_dot, "tone", "danger")
             self.service_status_label.setText("Ollama 未连接")
-            self.service_status_label.setStyleSheet(f"color: {DANGER}; font-size: 12px;")
-            self.start_local_btn.setVisible(self.location.currentText() == '本机')
+            set_widget_property(self.service_status_label, "tone", "danger")
+            self.start_local_btn.setVisible(self._is_local_service())
         else:
-            self.service_dot.setStyleSheet(f"color: {MUTED}; font-size: 11px;")
+            set_widget_property(self.service_dot, "tone", "neutral")
             self.service_status_label.setText("Ollama 未检测")
-            self.service_status_label.setStyleSheet(f"color: {MUTED}; font-size: 12px;")
+            set_widget_property(self.service_status_label, "tone", "neutral")
             self.start_local_btn.hide()
         if self.on_service_status is not None:
             self.on_service_status(self.service_connected, self.installed_models)
 
-    def _update_install_badge(self):
+    def _update_install_indicator(self):
         selected = self.model_text()
         busy = bool(self.worker and self.worker.is_alive())
         if not selected:
-            self.install_badge.set_badge("未选择", "neutral")
+            set_widget_property(self.install_dot, "tone", "neutral")
+            self.install_label.setText("未选择")
+            set_widget_property(self.install_label, "tone", "neutral")
             self.download_btn.hide()
             self.delete_btn.hide()
             return
         if self.installed_models is None:
-            self.install_badge.set_badge("待检测", "neutral")
+            set_widget_property(self.install_dot, "tone", "neutral")
+            self.install_label.setText("待检测")
+            set_widget_property(self.install_label, "tone", "neutral")
             self.delete_btn.hide()
             self.download_btn.setVisible(not busy)
             return
@@ -493,11 +491,15 @@ class SetupPanel(QWidget):
             m == selected or m == f"{selected}:latest" for m in self.installed_models
         )
         if installed:
-            self.install_badge.set_badge("已安装", "success")
+            set_widget_property(self.install_dot, "tone", "success")
+            self.install_label.setText("已安装")
+            set_widget_property(self.install_label, "tone", "success")
             self.download_btn.hide()
             self.delete_btn.setVisible(not busy)
         else:
-            self.install_badge.set_badge("未安装", "neutral")
+            set_widget_property(self.install_dot, "tone", "neutral")
+            self.install_label.setText("未安装")
+            set_widget_property(self.install_label, "tone", "neutral")
             self.delete_btn.hide()
             self.download_btn.setVisible(not busy)
 
@@ -511,25 +513,6 @@ class SetupPanel(QWidget):
         except AnalysisError as exc:
             raise ValueError(str(exc)) from exc
         return cfg
-
-    def _service_changed(self, *_):
-        if self._suspend_signals:
-            return
-        address = self.fields['base_url'].text().strip()
-        if address == self._service_address:
-            return
-        self._service_address = address
-        self.installed_models = None
-        self.service_connected = None
-        self.report = self.report_key = self.trial_context = None
-        self._apply_when_ready = False
-        self.render_models()
-        self._update_service_indicator()
-        self._update_install_badge()
-        if self.on_model_display_change is not None:
-            self.on_model_display_change()
-        self._notify_change()
-        self._schedule_auto_inspect()
 
     def render_models(self):
         curated_names = [name for name, _, _ in CURATED_MODELS]
@@ -566,34 +549,34 @@ class SetupPanel(QWidget):
             self.choose(name)
 
     def choose(self, name):
-        self.fields['model'].setText(name)
-
-    def _model_changed(self, *_):
-        if self._suspend_signals:
-            return
-        name = self.model_text()
-        if name != self._model_name:
-            self._model_name = name
+        clean = str(name or '').strip()
+        if self.fields['model'].text().strip() != clean:
+            self._suspend_signals = True
+            try:
+                self.fields['model'].setText(clean)
+            finally:
+                self._suspend_signals = False
+        if clean != self._model_name:
+            self._model_name = clean
+            self._analysis_state['model'] = clean
             self.report = self.report_key = self.trial_context = None
             self._apply_when_ready = False
+            self._dismiss_confirm()
             self._clear_error()
             if self.on_model_display_change is not None:
                 self.on_model_display_change()
             self._notify_change()
             self._schedule_auto_inspect()
         self.render_models()
-        self._update_install_badge()
-
-    def toggle_advanced(self):
-        self.advanced_open = not self.advanced_open
-        self.advanced.setVisible(self.advanced_open)
-        self.advanced_button.setText('高级参数  ▾' if self.advanced_open else '高级参数  ▸')
+        self._update_install_indicator()
 
     def set_controls_enabled(self, enabled: bool):
         self._external_locked = not enabled
         active = enabled and not (self.worker and self.worker.is_alive())
         for control in self.controls:
             control.setEnabled(active)
+        if not active:
+            self._dismiss_confirm()
 
     def ensure_checked(self):
         if self._external_locked or (self.worker and self.worker.is_alive()):
@@ -628,6 +611,7 @@ class SetupPanel(QWidget):
             if not silent:
                 self.show('上次请求尚未退出，请稍后再试', is_error=True)
             return
+        self._dismiss_confirm()
         self.stopped = threading.Event()
         if kind != 'inspect':
             self._apply_when_ready = False
@@ -680,6 +664,29 @@ class SetupPanel(QWidget):
             if not silent:
                 self.show(str(exc), is_error=True)
 
+    def _show_confirm(self, action: str, payload: dict, text: str, ok_label: str, ok_variant: str):
+        self._pending_confirm = (action, payload)
+        self.confirm_text.setText(text)
+        self.confirm_ok_btn.setText(ok_label)
+        set_widget_property(self.confirm_ok_btn, "variant", ok_variant)
+        self.confirm_box.show()
+
+    def _dismiss_confirm(self):
+        self._pending_confirm = None
+        self.confirm_box.hide()
+
+    def _accept_confirm(self):
+        pending = self._pending_confirm
+        self._dismiss_confirm()
+        if pending is None:
+            return
+        action, payload = pending
+        if action == 'download':
+            self._start_download(payload['cfg'], payload['preview'])
+        elif action == 'delete':
+            cfg = payload['cfg']
+            self.launch('delete', lambda records: delete_model(cfg), cfg)
+
     def download(self):
         try:
             cfg = self.current()
@@ -688,10 +695,10 @@ class SetupPanel(QWidget):
             self.show(str(exc), is_error=True)
             return
         size_line = size(preview['bytes']) if preview.get('bytes') else '未知（自定义模型，未经验证）'
-        text = f"模型：{preview['model']}\n大小：{size_line}\n目标：{preview['service']}\n\n确认开始下载？"
-        if QMessageBox.question(self.window(), '下载模型', text) != QMessageBox.Yes:
-            return
+        text = f"下载模型 {preview['model']}（{size_line}）到 {preview['service']}？"
+        self._show_confirm('download', {'cfg': cfg, 'preview': preview}, text, '确认下载', 'primary')
 
+    def _start_download(self, cfg, preview):
         def download_task(records):
             events = self.events
             self.pull = ModelPull(
@@ -716,12 +723,8 @@ class SetupPanel(QWidget):
         model = cfg['analysis']['model']
         if not model:
             return
-        if QMessageBox.question(
-            self.window(), '卸载模型',
-            f'确定从 Ollama 卸载模型 {model}？\n\n卸载后如需再次使用需重新下载。',
-        ) != QMessageBox.Yes:
-            return
-        self.launch('delete', lambda records: delete_model(cfg), cfg)
+        text = f"确定从 Ollama 卸载 {model}？卸载后如需使用需重新下载。"
+        self._show_confirm('delete', {'cfg': cfg}, text, '确认卸载', 'danger_text')
 
     def apply(self):
         try:
@@ -737,6 +740,7 @@ class SetupPanel(QWidget):
             self.show(str(exc), is_error=True)
 
     def cancel(self):
+        self._dismiss_confirm()
         self.stopped.set()
         if self.pull:
             self.pull.cancel()
@@ -755,8 +759,9 @@ class SetupPanel(QWidget):
         if not current or current not in installed:
             self._suspend_signals = True
             try:
-                self.fields['model'].setText(installed[0])
                 self._model_name = installed[0]
+                self._analysis_state['model'] = installed[0]
+                self.fields['model'].setText(installed[0])
             finally:
                 self._suspend_signals = False
             self.render_models()
@@ -790,16 +795,16 @@ class SetupPanel(QWidget):
                 except ValueError:
                     current_key = None
                 if self.stopped.is_set():
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     self.show('操作已取消')
                 elif key != current_key:
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     self.show('设置已变化，旧结果已丢弃')
                 elif status == 'error':
                     if kind in ('models', 'start'):
                         self.service_connected = False
                         self._update_service_indicator()
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     self.show(value, is_error=True)
                 elif kind == 'delete':
                     self.installed_models = value
@@ -807,7 +812,7 @@ class SetupPanel(QWidget):
                     self.report = self.report_key = self.trial_context = None
                     self.render_models()
                     self._update_service_indicator()
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     self.show('模型已卸载')
                 elif kind in ('models', 'start'):
                     self.installed_models = value
@@ -815,7 +820,7 @@ class SetupPanel(QWidget):
                     self._auto_mount_installed_model(value)
                     self.render_models()
                     self._update_service_indicator()
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     self.show('已连接 Ollama 服务')
                 else:
                     self.report, self.report_key = value, key
@@ -828,7 +833,7 @@ class SetupPanel(QWidget):
                             self._auto_mount_installed_model(self.installed_models)
                         self.render_models()
                     self._update_service_indicator()
-                    self._update_install_badge()
+                    self._update_install_indicator()
                     if value.get('status') == 'service_error':
                         self.show('连接失败：请确认 Ollama 已启动', detail=report_text(value), is_error=True)
                     else:
@@ -840,28 +845,3 @@ class SetupPanel(QWidget):
                     self.on_model_display_change()
         except queue.Empty:
             pass
-
-
-class SetupDialog(QDialog):
-    """Standalone modal wrapper around SetupPanel."""
-
-    def __init__(self, parent, config, records_root, runtime, on_apply):
-        super().__init__(parent)
-        self.setWindowTitle('AI 模型设置')
-        self.resize(740, 460)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        layout.addWidget(scroll)
-
-        def apply_and_close(cfg, ready_key):
-            on_apply(cfg, ready_key)
-            self.accept()
-
-        self.panel = SetupPanel(scroll, config, records_root, runtime, apply_and_close)
-        scroll.setWidget(self.panel)
-
-    def closeEvent(self, event):
-        self.panel.shutdown()
-        super().closeEvent(event)
