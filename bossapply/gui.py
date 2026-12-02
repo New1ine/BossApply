@@ -718,18 +718,29 @@ class Desktop(QMainWindow):
         ai_layout.setContentsMargins(0, SPACE_1, 0, 0)
         ai_layout.setSpacing(SPACE_3)
 
-        # Model status text row (no colored block button)
+        # Model status pill (matches topbar DeviceStatusPill capsule)
         model_row = QHBoxLayout()
         model_row.setContentsMargins(0, 0, 0, 0)
-        model_row.setSpacing(SPACE_2)
-        self.model_dot = QLabel("●", self.ai_fields)
+        model_row.setSpacing(0)
+
+        self.model_pill = QFrame(self.ai_fields)
+        self.model_pill.setObjectName("DevicePill")
+        self.model_pill.setFixedHeight(HEIGHT_CONTROL)
+        self.model_pill.setCursor(Qt.PointingHandCursor)
+        self.model_pill.setToolTip("管理 AI 模型")
+        mp_layout = QHBoxLayout(self.model_pill)
+        mp_layout.setContentsMargins(SPACE_3, 0, SPACE_3, 0)
+        mp_layout.setSpacing(SPACE_2)
+
+        self.model_dot = QLabel("●", self.model_pill)
         self.model_dot.setProperty("role", "status_dot")
         self.model_dot.setProperty("tone", "neutral")
-        model_row.addWidget(self.model_dot)
+        mp_layout.addWidget(self.model_dot)
 
         self.model_link = make_button("未检测到模型 · 去设置", "model_link", height=HEIGHT_CONTROL,
                                       on_click=self.open_ai_setup)
-        model_row.addWidget(self.model_link)
+        mp_layout.addWidget(self.model_link)
+        model_row.addWidget(self.model_pill)
         model_row.addStretch(1)
         ai_layout.addLayout(model_row)
 
