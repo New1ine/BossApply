@@ -15,7 +15,7 @@ scripts/           Windows、Linux 构建与真机诊断脚本
 tests/             回归测试
 ```
 
-从源码运行时，配置文件是项目根目录的 `config.json`。Windows 打包版的配置文件是 `%APPDATA%\BossApply\config.json`。投递统计 `delivery_stats.sqlite3` 保存在对应的配置目录。本地配置、投递统计、ADB 文件和构建产物均不纳入 Git。
+从源码运行时，配置文件是项目根目录的 `config.json`。Windows 打包版的配置文件是 `%APPDATA%\BossApply\config.json`。投递统计 `delivery_stats.sqlite3` 保存在对应的配置目录。如需自定义 AI 筛选与评分提示词，可在配置目录放置 `ai_prompts.json`（源码运行为项目根目录 `ai_prompts.json`，Windows 打包版为 `%APPDATA%\BossApply\ai_prompts.json`，格式可参考内置默认文件 `bossapply/analysis/ai_prompts.json`）；未放置时默认使用内置提示词。本地配置、投递统计、ADB 文件和构建产物均不纳入 Git。
 
 ## 部署运行
 
