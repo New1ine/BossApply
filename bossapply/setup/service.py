@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import socket
 import subprocess
@@ -113,19 +114,98 @@ def _system_ollama_exe() -> Path | None:
     return None
 
 
+OLLAMA_DOWNLOAD_WORKERS = 6
+OLLAMA_RANGE_CHUNK_BYTES = 4 * 1024 * 1024
+OLLAMA_MIN_RANGE_TOTAL = 4 * 1024 * 1024
+
+
 def has_local_ollama() -> bool:
     return _portable_ollama_exe() is not None or _system_ollama_exe() is not None
 
 
-def _has_system_proxy() -> bool:
+def _normalize_proxy_url(raw: str | None) -> str:
+    value = str(raw or '').strip()
+    if not value:
+        return ''
+    if '://' not in value:
+        return 'http://' + value
+    return value
+
+
+def detect_system_proxy() -> dict[str, str]:
+    """Return normalized {'http': ..., 'https': ...} from env or OS proxy settings."""
     proxies = urllib.request.getproxies()
-    return bool(proxies.get('https') or proxies.get('http') or proxies.get('all'))
+    http_p = _normalize_proxy_url(proxies.get('http') or proxies.get('all'))
+    https_p = _normalize_proxy_url(proxies.get('https') or proxies.get('all') or http_p)
+    if not http_p and https_p:
+        http_p = https_p
+    result: dict[str, str] = {}
+    if http_p:
+        result['http'] = http_p
+    if https_p:
+        result['https'] = https_p
+    return result
+
+
+def _has_system_proxy() -> bool:
+    return bool(detect_system_proxy())
+
+
+def proxy_signature(base_env: dict[str, str] | None = None) -> str:
+    """Canonical signature of the effective proxy that local Ollama will use."""
+    env = os.environ if base_env is None else base_env
+    http_p = _normalize_proxy_url(env.get('HTTP_PROXY') or env.get('http_proxy'))
+    https_p = _normalize_proxy_url(env.get('HTTPS_PROXY') or env.get('https_proxy'))
+    if not http_p and not https_p:
+        detected = detect_system_proxy()
+        http_p = detected.get('http', '')
+        https_p = detected.get('https', '')
+    if not http_p and not https_p:
+        return ''
+    return f'http={http_p};https={https_p}'
+
+
+def _ollama_proxy_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Build process env for local Ollama with Windows system proxy and loopback NO_PROXY."""
+    env = (os.environ if base_env is None else base_env).copy()
+    has_env_proxy = bool(
+        env.get('HTTP_PROXY') or env.get('http_proxy')
+        or env.get('HTTPS_PROXY') or env.get('https_proxy')
+    )
+    if not has_env_proxy:
+        detected = detect_system_proxy()
+        if detected.get('http'):
+            env['HTTP_PROXY'] = detected['http']
+            env['http_proxy'] = detected['http']
+        if detected.get('https'):
+            env['HTTPS_PROXY'] = detected['https']
+            env['https_proxy'] = detected['https']
+    existing_no = env.get('NO_PROXY') or env.get('no_proxy') or ''
+    hosts = [item.strip() for item in existing_no.split(',') if item.strip()]
+    for required in ('127.0.0.1', 'localhost', '::1'):
+        if required not in hosts:
+            hosts.append(required)
+    no_proxy_val = ','.join(hosts)
+    env['NO_PROXY'] = no_proxy_val
+    env['no_proxy'] = no_proxy_val
+    return env
 
 
 def ollama_download_urls() -> list[str]:
     if _has_system_proxy():
         return [OLLAMA_GITHUB_URL, *OLLAMA_MIRROR_URLS]
     return [*OLLAMA_MIRROR_URLS, OLLAMA_GITHUB_URL]
+
+
+def _download_source_label(url: str) -> str:
+    if url == OLLAMA_GITHUB_URL:
+        return '官方源'
+    host = urlsplit(url).hostname or url
+    return f'镜像 {host}'
+
+
+class _RangeNotSupported(RuntimeError):
+    pass
 
 
 def _extract_ollama_zip(zip_path: Path, *, progress_cb=None, stopped=None) -> Path:
@@ -216,20 +296,242 @@ def install_local_ollama_zip(config, zip_path, *, progress_cb=None, stopped=None
     return start_existing_local_service(config, stopped=stopped)
 
 
+def _load_resume_meta(meta_path: Path, part_path: Path, total: int, chunk_size: int) -> set[int]:
+    if not meta_path.is_file() or not part_path.is_file():
+        return set()
+    try:
+        if part_path.stat().st_size != total:
+            return set()
+        data = json.loads(meta_path.read_text(encoding='utf-8'))
+        if data.get('total') != total or data.get('chunk_size') != chunk_size:
+            return set()
+        done = data.get('done')
+        if isinstance(done, list) and all(isinstance(i, int) and i >= 0 for i in done):
+            return set(done)
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def _save_resume_meta(meta_path: Path, total: int, chunk_size: int, done_chunks: set[int]) -> None:
+    payload = json.dumps({'total': total, 'chunk_size': chunk_size, 'done': sorted(done_chunks)})
+    tmp_path = meta_path.with_suffix('.meta.tmp')
+    try:
+        tmp_path.write_text(payload, encoding='utf-8')
+        tmp_path.replace(meta_path)
+    except OSError:
+        try:
+            meta_path.write_text(payload, encoding='utf-8')
+        except OSError:
+            pass
+
+
+def _download_range_parallel(
+    resolved_url: str,
+    total: int,
+    part_path: Path,
+    meta_path: Path,
+    *,
+    source_label: str,
+    using_proxy: bool,
+    progress_cb=None,
+    stopped=None,
+    resp_lock: threading.Lock,
+    active_resps: set,
+    workers: int | None = None,
+    chunk_size: int | None = None,
+) -> None:
+    """Download a file using parallel HTTP Range requests with chunk-level resume."""
+    workers = OLLAMA_DOWNLOAD_WORKERS if workers is None else workers
+    chunk_size = OLLAMA_RANGE_CHUNK_BYTES if chunk_size is None else chunk_size
+    chunks: list[tuple[int, int, int]] = []
+    offset = 0
+    idx = 0
+    while offset < total:
+        end = min(total - 1, offset + chunk_size - 1)
+        chunks.append((idx, offset, end))
+        offset = end + 1
+        idx += 1
+
+    done_chunks = _load_resume_meta(meta_path, part_path, total, chunk_size)
+    if not done_chunks:
+        with open(part_path, 'wb') as init_f:
+            init_f.truncate(total)
+        _save_resume_meta(meta_path, total, chunk_size, done_chunks)
+
+    completed_bytes = sum(end - start + 1 for c_idx, start, end in chunks if c_idx in done_chunks)
+    if progress_cb is not None:
+        progress_cb({
+            'completed': completed_bytes, 'total': total, 'stage': 'download',
+            'source': source_label, 'proxy': using_proxy,
+        })
+
+    work_q: queue.Queue[tuple[int, int, int]] = queue.Queue()
+    for item in chunks:
+        if item[0] not in done_chunks:
+            work_q.put(item)
+
+    if work_q.empty():
+        return
+
+    state_lock = threading.Lock()
+    file_lock = threading.Lock()
+    abort = threading.Event()
+    first_error: list[BaseException] = []
+    last_report = [0.0]
+
+    def _abort_all(exc: BaseException):
+        with state_lock:
+            if not first_error:
+                first_error.append(exc)
+        abort.set()
+        with resp_lock:
+            to_close = list(active_resps)
+        for r in to_close:
+            _close_http_response(r)
+
+    with open(part_path, 'r+b') as out_file:
+        def _worker():
+            nonlocal completed_bytes
+            while not abort.is_set():
+                if stopped is not None and stopped.is_set():
+                    abort.set()
+                    return
+                try:
+                    c_idx, start, end = work_q.get_nowait()
+                except queue.Empty:
+                    return
+                expected_len = end - start + 1
+                last_exc: BaseException | None = None
+                succeeded = False
+                for _attempt in range(3):
+                    if abort.is_set() or (stopped is not None and stopped.is_set()):
+                        abort.set()
+                        return
+                    chunk_added = 0
+                    buf = bytearray()
+                    try:
+                        req = urllib.request.Request(
+                            resolved_url,
+                            headers={'User-Agent': 'BossApply/1.0', 'Range': f'bytes={start}-{end}'},
+                        )
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            with resp_lock:
+                                active_resps.add(resp)
+                            try:
+                                status = getattr(resp, 'status', None)
+                                if status is not None and status != 206:
+                                    raise _RangeNotSupported(f'服务端返回 HTTP {status}，不支持分片下载')
+                                while len(buf) < expected_len:
+                                    if abort.is_set() or (stopped is not None and stopped.is_set()):
+                                        raise RuntimeError('已取消下载')
+                                    piece = resp.read(min(262144, expected_len - len(buf)))
+                                    if not piece:
+                                        break
+                                    buf.extend(piece)
+                                    piece_len = len(piece)
+                                    chunk_added += piece_len
+                                    emit = False
+                                    with state_lock:
+                                        completed_bytes += piece_len
+                                        cur_completed = completed_bytes
+                                        now = time.monotonic()
+                                        if progress_cb is not None and (now - last_report[0] >= 0.08 or cur_completed >= total):
+                                            last_report[0] = now
+                                            emit = True
+                                    if emit and progress_cb is not None:
+                                        progress_cb({
+                                            'completed': cur_completed, 'total': total, 'stage': 'download',
+                                            'source': source_label, 'proxy': using_proxy,
+                                        })
+                            finally:
+                                with resp_lock:
+                                    active_resps.discard(resp)
+                        if len(buf) != expected_len:
+                            raise OSError(f'分片长度不完整（{len(buf)}/{expected_len}）')
+                        with file_lock:
+                            out_file.seek(start)
+                            out_file.write(buf)
+                        with state_lock:
+                            done_chunks.add(c_idx)
+                            _save_resume_meta(meta_path, total, chunk_size, done_chunks)
+                        succeeded = True
+                        break
+                    except _RangeNotSupported as exc:
+                        if chunk_added:
+                            with state_lock:
+                                completed_bytes = max(0, completed_bytes - chunk_added)
+                        _abort_all(exc)
+                        return
+                    except (urllib.error.URLError, OSError, RuntimeError) as exc:
+                        if chunk_added:
+                            with state_lock:
+                                completed_bytes = max(0, completed_bytes - chunk_added)
+                        if abort.is_set() or (stopped is not None and stopped.is_set()):
+                            abort.set()
+                            return
+                        last_exc = exc
+                if not succeeded:
+                    _abort_all(last_exc or RuntimeError('分片下载失败'))
+                    return
+
+        thread_count = min(max(1, workers), work_q.qsize())
+        pool = [
+            threading.Thread(target=_worker, daemon=True, name=f'BossApply-dl-{i}')
+            for i in range(thread_count)
+        ]
+        for t in pool:
+            t.start()
+        for t in pool:
+            t.join()
+
+    if stopped is not None and stopped.is_set():
+        raise RuntimeError('已取消下载')
+    if first_error:
+        raise first_error[0]
+    if progress_cb is not None:
+        progress_cb({
+            'completed': total, 'total': total, 'stage': 'download',
+            'source': source_label, 'proxy': using_proxy,
+        })
+
+
 def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
-    """Download ollama-windows-amd64.zip (proxy->official, no-proxy->mirror), extract, and start."""
+    """Download ollama-windows-amd64.zip (parallel Range + resume), extract, and start."""
     root = portable_root()
     ollama_dir = root / 'Ollama'
     ollama_dir.mkdir(parents=True, exist_ok=True)
     part_path = ollama_dir / 'ollama-windows-amd64.zip.part'
+    meta_path = ollama_dir / 'ollama-windows-amd64.zip.meta'
     zip_path = ollama_dir / 'ollama-windows-amd64.zip'
 
+    using_proxy = _has_system_proxy()
     if progress_cb is not None:
-        progress_cb({'completed': 0, 'total': 0, 'stage': 'download'})
+        progress_cb({'completed': 0, 'total': 0, 'stage': 'download', 'proxy': using_proxy})
 
     urls = ollama_download_urls()
     resp_lock = threading.Lock()
-    active_resp = [None]
+    active_resps: set = set()
+
+    def _stream_single(resp, total: int, source_label: str):
+        completed = 0
+        last_report = 0.0
+        with open(part_path, 'wb') as out:
+            while True:
+                if stopped is not None and stopped.is_set():
+                    raise RuntimeError('已取消下载')
+                chunk = resp.read(262144)
+                if not chunk:
+                    break
+                out.write(chunk)
+                completed += len(chunk)
+                now = time.monotonic()
+                if progress_cb is not None and total > 0 and (now - last_report >= 0.08 or completed >= total):
+                    last_report = now
+                    progress_cb({
+                        'completed': completed, 'total': total, 'stage': 'download',
+                        'source': source_label, 'proxy': using_proxy,
+                    })
 
     def _download_all():
         last_error = None
@@ -237,43 +539,71 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
         for url in urls:
             if stopped is not None and stopped.is_set():
                 raise RuntimeError('已取消下载')
-            if part_path.exists():
-                part_path.unlink(missing_ok=True)
+            source_label = _download_source_label(url)
+            if progress_cb is not None:
+                progress_cb({
+                    'completed': 0, 'total': 0, 'stage': 'download',
+                    'source': source_label, 'proxy': using_proxy,
+                })
+            used_range = False
             try:
                 req = urllib.request.Request(url, headers={'User-Agent': 'BossApply/1.0'})
                 with urllib.request.urlopen(req, timeout=20) as resp:
                     with resp_lock:
-                        active_resp[0] = resp
+                        active_resps.add(resp)
                     try:
                         total_hdr = resp.headers.get('Content-Length')
                         total = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
-                        completed = 0
-                        with open(part_path, 'wb') as out:
-                            while True:
-                                if stopped is not None and stopped.is_set():
-                                    raise RuntimeError('已取消下载')
-                                chunk = resp.read(262144)
-                                if not chunk:
-                                    break
-                                out.write(chunk)
-                                completed += len(chunk)
-                                if progress_cb is not None and total > 0:
-                                    progress_cb({'completed': completed, 'total': total, 'stage': 'download'})
+                        accept_ranges = str(resp.headers.get('Accept-Ranges') or '').lower() == 'bytes'
+                        geturl = getattr(resp, 'geturl', None)
+                        resolved_url = geturl() if callable(geturl) else ''
+                        can_range = bool(accept_ranges and total >= OLLAMA_MIN_RANGE_TOTAL and resolved_url)
+                        if not can_range:
+                            meta_path.unlink(missing_ok=True)
+                            _stream_single(resp, total, source_label)
                     finally:
                         with resp_lock:
-                            if active_resp[0] is resp:
-                                active_resp[0] = None
-                if part_path.stat().st_size < 1_000_000:
+                            active_resps.discard(resp)
+
+                if can_range:
+                    used_range = True
+                    try:
+                        _download_range_parallel(
+                            resolved_url, total, part_path, meta_path,
+                            source_label=source_label, using_proxy=using_proxy,
+                            progress_cb=progress_cb, stopped=stopped,
+                            resp_lock=resp_lock, active_resps=active_resps,
+                        )
+                    except _RangeNotSupported:
+                        used_range = False
+                        meta_path.unlink(missing_ok=True)
+                        req2 = urllib.request.Request(resolved_url, headers={'User-Agent': 'BossApply/1.0'})
+                        with urllib.request.urlopen(req2, timeout=20) as resp2:
+                            with resp_lock:
+                                active_resps.add(resp2)
+                            try:
+                                _stream_single(resp2, total, source_label)
+                            finally:
+                                with resp_lock:
+                                    active_resps.discard(resp2)
+
+                if not part_path.is_file() or part_path.stat().st_size < 1_000_000:
                     raise RuntimeError('下载文件不完整，尝试下一个镜像源')
+                meta_path.unlink(missing_ok=True)
                 if zip_path.exists():
                     zip_path.unlink(missing_ok=True)
                 part_path.rename(zip_path)
                 downloaded_ok = True
                 break
             except (urllib.error.URLError, OSError, RuntimeError) as exc:
-                part_path.unlink(missing_ok=True)
                 if stopped is not None and stopped.is_set():
+                    if not used_range:
+                        part_path.unlink(missing_ok=True)
+                        meta_path.unlink(missing_ok=True)
                     raise RuntimeError('已取消下载') from exc
+                if not used_range:
+                    part_path.unlink(missing_ok=True)
+                    meta_path.unlink(missing_ok=True)
                 last_error = exc
         if not downloaded_ok:
             raise RuntimeError(f'下载 Ollama 失败，可手动下载后使用「导入 ZIP…」：{last_error}')
@@ -297,8 +627,9 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
         while not done.wait(0.05):
             if stopped.is_set():
                 with resp_lock:
-                    resp = active_resp[0]
-                _close_http_response(resp)
+                    to_close = list(active_resps)
+                for resp in to_close:
+                    _close_http_response(resp)
                 raise RuntimeError('已取消下载')
         if stopped.is_set():
             raise RuntimeError('已取消下载')
@@ -316,6 +647,40 @@ def install_local_ollama_online(config, *, progress_cb=None, stopped=None):
     return start_existing_local_service(config, stopped=stopped)
 
 
+def ensure_local_service_proxy_synced(config, *, stopped=None) -> bool:
+    """Restart managed local portable Ollama if the Windows system proxy changed since launch."""
+    if sys.platform != 'win32':
+        return False
+    if stopped is not None and stopped.is_set():
+        return False
+    try:
+        options = model_config(config)
+    except AnalysisError:
+        return False
+    url = urlsplit(options.base_url)
+    if (service_scope(options.base_url, config.get('setup', {}).get('service_location', 'auto')) != 'local'
+            or url.scheme != 'http' or (url.port or 11434) != 11434 or url.path.rstrip('/')):
+        return False
+    ollama_dir = portable_root() / 'Ollama'
+    pid_file = ollama_dir / 'server.pid'
+    proxy_file = ollama_dir / 'server.proxy'
+    stop_script = ollama_dir / 'Stop-Ollama.ps1'
+    start_script = ollama_dir / 'Start-Ollama.ps1'
+    if not (pid_file.is_file() and stop_script.is_file() and start_script.is_file()):
+        return False
+    current_sig = proxy_signature()
+    recorded_sig = proxy_file.read_text(encoding='utf-8').strip() if proxy_file.is_file() else ''
+    if recorded_sig == current_sig:
+        return False
+    subprocess.run(
+        ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(stop_script)],
+        capture_output=True, text=True, timeout=20,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+    )
+    start_existing_local_service(config, stopped=stopped)
+    return True
+
+
 def start_existing_local_service(config, *, stopped=None):
     """User-triggered launcher for portable or system-installed local Ollama."""
     if stopped is not None and stopped.is_set():
@@ -328,9 +693,10 @@ def start_existing_local_service(config, *, stopped=None):
 
     portable_exe = _portable_ollama_exe()
     script = portable_root() / 'Ollama/Start-Ollama.ps1'
+    env = _ollama_proxy_env()
     if sys.platform == 'win32' and script.is_file() and (portable_exe is not None or _system_ollama_exe() is None):
         result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
-                                capture_output=True, text=True, timeout=20,
+                                env=env, capture_output=True, text=True, timeout=20,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if result.returncode:
             raise ValueError('本机服务未能启动，请检查端口或 local-ai/Ollama/logs；未下载模型')
@@ -338,7 +704,6 @@ def start_existing_local_service(config, *, stopped=None):
         exe = portable_exe or _system_ollama_exe()
         if exe is None:
             raise ValueError('未找到本机 Ollama，请点击「安装 Ollama」在线安装或导入 ZIP')
-        env = os.environ.copy()
         env['OLLAMA_HOST'] = '127.0.0.1:11434'
         if portable_exe is not None:
             models_dir = portable_root() / 'OllamaModels'

@@ -1,10 +1,12 @@
 """PySide6 embedded AI model & service section for the Settings drawer.
 Workers do I/O; Qt main thread only renders queued results.
 """
+from collections import deque
 import copy
 from pathlib import Path
 import queue
 import threading
+import time
 import uuid
 
 from PySide6.QtCore import Qt, QTimer
@@ -16,7 +18,8 @@ from PySide6.QtWidgets import (
 from .config import normalize_setup
 from .service import (
     ModelPull, PullCancelled, available_model_names, delete_model,
-    download_preview_by_name, has_local_ollama, inspect_service,
+    detect_system_proxy, download_preview_by_name,
+    ensure_local_service_proxy_synced, has_local_ollama, inspect_service,
     install_local_ollama_online, install_local_ollama_zip, model_config,
     service_scope, start_existing_local_service,
 )
@@ -50,6 +53,26 @@ def readiness_key(config):
 
 def size(value):
     return '未知' if value is None else f'{value / 1024**3:.2f} GiB'
+
+
+def _format_bytes(value: int) -> str:
+    if value >= 1024**3:
+        return f'{value / 1024**3:.2f} GB'
+    if value >= 1024**2:
+        return f'{value / 1024**2:.1f} MB'
+    if value >= 1024:
+        return f'{value / 1024:.0f} KB'
+    return f'{value} B'
+
+
+def _format_speed(bps: float) -> str:
+    if bps <= 0:
+        return ''
+    if bps >= 1024**2:
+        return f'{bps / 1024**2:.1f} MB/s'
+    if bps >= 1024:
+        return f'{bps / 1024:.0f} KB/s'
+    return f'{bps:.0f} B/s'
 
 
 def display_model_name(model_name):
@@ -130,6 +153,9 @@ class SetupPanel(QWidget):
         self._user_picked_model = False
         self._external_locked = False
         self._pending_confirm: tuple[str, dict] | None = None
+        self._dl_speed_samples: deque[tuple[float, int]] = deque(maxlen=40)
+        self._dl_last_total: int | None = None
+        self._dl_proxy_hint: str = ''
 
         # Preserved config values (no advanced UI fields, still read/written cleanly)
         self._analysis_state = copy.deepcopy(config['analysis'])
@@ -234,7 +260,10 @@ class SetupPanel(QWidget):
 
         # Download progress row (hidden unless downloading)
         self.progress_row = QWidget(self)
-        prog_layout = QHBoxLayout(self.progress_row)
+        prog_outer = QVBoxLayout(self.progress_row)
+        prog_outer.setContentsMargins(0, 0, 0, 0)
+        prog_outer.setSpacing(SPACE_1)
+        prog_layout = QHBoxLayout()
         prog_layout.setContentsMargins(0, 0, 0, 0)
         prog_layout.setSpacing(SPACE_2)
         self.download_bar = QProgressBar(self.progress_row)
@@ -247,6 +276,11 @@ class SetupPanel(QWidget):
         self.download_pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.download_pct.setProperty("role", "muted")
         prog_layout.addWidget(self.download_pct)
+        prog_outer.addLayout(prog_layout)
+        self.download_detail = QLabel("", self.progress_row)
+        self.download_detail.setProperty("role", "muted")
+        self.download_detail.hide()
+        prog_outer.addWidget(self.download_detail)
         self.progress_row.hide()
         root.addWidget(self.progress_row)
 
@@ -656,6 +690,11 @@ class SetupPanel(QWidget):
         for control in self.controls:
             control.setEnabled(False)
         if kind in ('download', 'install_ollama'):
+            self._dl_speed_samples.clear()
+            self._dl_last_total = None
+            self._dl_proxy_hint = '代理' if detect_system_proxy() else '直连'
+            self.download_detail.setText('')
+            self.download_detail.hide()
             self.download_btn.hide()
             self.delete_btn.hide()
             self.cancel_btn.show()
@@ -756,6 +795,13 @@ class SetupPanel(QWidget):
     def _start_download(self, cfg, preview):
         def download_task(records):
             events = self.events
+            try:
+                if ensure_local_service_proxy_synced(cfg, stopped=self.stopped):
+                    events.put(('progress', '', '', {'stage': 'proxy_sync'}))
+            except (OSError, ValueError, AnalysisError):
+                pass
+            if self.stopped.is_set():
+                raise PullCancelled('已取消下载')
             self.pull = ModelPull(
                 cfg, preview, records, lambda event: events.put(('progress', '', '', event)),
                 runtime=self.runtime, allow_unverified=bool(preview.get('unverified')),
@@ -833,6 +879,28 @@ class SetupPanel(QWidget):
                 self.on_model_display_change()
             self._notify_change()
 
+    def _update_download_speed(self, completed: int, total: int) -> float:
+        now = time.monotonic()
+        if self._dl_last_total != total or (self._dl_speed_samples and completed < self._dl_speed_samples[-1][1]):
+            self._dl_speed_samples.clear()
+            self._dl_last_total = total
+        self._dl_speed_samples.append((now, completed))
+        while len(self._dl_speed_samples) > 2 and now - self._dl_speed_samples[0][0] > 3.0:
+            self._dl_speed_samples.popleft()
+        if len(self._dl_speed_samples) < 2:
+            return 0.0
+        dt = self._dl_speed_samples[-1][0] - self._dl_speed_samples[0][0]
+        db = self._dl_speed_samples[-1][1] - self._dl_speed_samples[0][1]
+        return (db / dt) if dt > 0.05 and db > 0 else 0.0
+
+    def _set_download_detail(self, text: str):
+        if text:
+            self.download_detail.setText(text)
+            self.download_detail.show()
+        else:
+            self.download_detail.setText('')
+            self.download_detail.hide()
+
     def poll(self):
         if self.closing:
             return
@@ -847,31 +915,48 @@ class SetupPanel(QWidget):
                         if stage == 'starting':
                             self.download_bar.setRange(0, 0)
                             self.download_pct.setText("启动中…")
+                            self._set_download_detail('')
+                        elif stage == 'proxy_sync':
+                            self.download_bar.setRange(0, 0)
+                            self.download_pct.setText("同步代理…")
+                            self._set_download_detail('已按当前系统代理重启本地 Ollama')
                         elif stage == 'extract':
                             self.download_bar.setRange(0, 100)
                             pct = max(0, min(100, int(round(completed / total * 100)))) if isinstance(completed, int) and isinstance(total, int) and total > 0 else 0
                             self.download_bar.setValue(pct)
                             self.download_pct.setText(f"解压中 {pct}%")
+                            self._set_download_detail('')
                         elif stage == 'download':
+                            source = value.get('source') or ''
+                            proxy_tag = '代理' if value.get('proxy') else '直连'
+                            src_desc = f'{source}（{proxy_tag}）' if source else proxy_tag
                             if isinstance(completed, int) and isinstance(total, int) and total > 0:
                                 self.download_bar.setRange(0, 100)
                                 pct = max(0, min(100, int(round(completed / total * 100))))
                                 self.download_bar.setValue(pct)
                                 self.download_pct.setText(f"下载中 {pct}%")
+                                speed = _format_speed(self._update_download_speed(completed, total))
+                                parts = [p for p in (speed, f'{_format_bytes(completed)} / {_format_bytes(total)}', src_desc) if p]
+                                self._set_download_detail(' · '.join(parts))
                             else:
                                 self.download_bar.setRange(0, 0)
                                 self.download_pct.setText("连接中…")
+                                self._set_download_detail(f'正在连接 {src_desc}…' if source else '')
                         elif isinstance(completed, int) and isinstance(total, int) and total > 0:
                             self.download_bar.setRange(0, 100)
                             pct = max(0, min(100, int(round(completed / total * 100))))
                             self.download_bar.setValue(pct)
                             self.download_pct.setText(f"{pct}%")
+                            speed = _format_speed(self._update_download_speed(completed, total))
+                            parts = [p for p in (speed, f'{_format_bytes(completed)} / {_format_bytes(total)}', self._dl_proxy_hint) if p]
+                            self._set_download_detail(' · '.join(parts))
                     continue
                 active = not self._external_locked
                 for control in self.controls:
                     control.setEnabled(active)
                 self.cancel_btn.hide()
                 self.download_bar.setRange(0, 100)
+                self._set_download_detail('')
                 self.progress_row.hide()
                 self.pull = None
                 try:
