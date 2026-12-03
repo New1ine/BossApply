@@ -504,6 +504,7 @@ class SetupPanel(QWidget):
             local = self._is_local_service()
             if local:
                 self.start_local_btn.setText("启动服务" if has_local_ollama() else "安装 Ollama")
+                set_widget_property(self.start_local_btn, "variant", "primary")
             self.start_local_btn.setVisible(local)
         else:
             set_widget_property(self.service_dot, "tone", "neutral")
@@ -516,6 +517,16 @@ class SetupPanel(QWidget):
     def _update_install_indicator(self):
         selected = self.model_text()
         busy = bool(self.worker and self.worker.is_alive())
+        if self.service_connected is False:
+            set_widget_property(self.install_dot, "tone", "neutral")
+            if self._is_local_service() and not has_local_ollama():
+                self.install_label.setText("需先安装 Ollama")
+            else:
+                self.install_label.setText("需先启动服务")
+            set_widget_property(self.install_label, "tone", "neutral")
+            self.download_btn.hide()
+            self.delete_btn.hide()
+            return
         if not selected:
             set_widget_property(self.install_dot, "tone", "neutral")
             self.install_label.setText("未选择")
@@ -805,6 +816,7 @@ class SetupPanel(QWidget):
             self.pull = ModelPull(
                 cfg, preview, records, lambda event: events.put(('progress', '', '', event)),
                 runtime=self.runtime, allow_unverified=bool(preview.get('unverified')),
+                use_mirror=True,
             )
             if self.stopped.is_set():
                 self.pull.cancel()
@@ -926,6 +938,23 @@ class SetupPanel(QWidget):
                             self.download_bar.setValue(pct)
                             self.download_pct.setText(f"解压中 {pct}%")
                             self._set_download_detail('')
+                        elif stage == 'verify':
+                            self.download_bar.setRange(0, 100)
+                            pct = max(0, min(100, int(round(completed / total * 100)))) if isinstance(completed, int) and isinstance(total, int) and total > 0 else 0
+                            self.download_bar.setValue(pct)
+                            self.download_pct.setText(f"校验中 {pct}%")
+                            self._set_download_detail('SHA256 完整性校验')
+                        elif stage == 'import':
+                            if isinstance(completed, int) and isinstance(total, int) and total > 0:
+                                self.download_bar.setRange(0, 100)
+                                pct = max(0, min(100, int(round(completed / total * 100))))
+                                self.download_bar.setValue(pct)
+                                self.download_pct.setText(f"导入中 {pct}%")
+                                self._set_download_detail('正在注册到本机 Ollama')
+                            else:
+                                self.download_bar.setRange(0, 0)
+                                self.download_pct.setText("导入中…")
+                                self._set_download_detail('正在注册到本机 Ollama')
                         elif stage == 'download':
                             source = value.get('source') or ''
                             proxy_tag = '代理' if value.get('proxy') else '直连'

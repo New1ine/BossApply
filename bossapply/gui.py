@@ -2290,6 +2290,11 @@ class Desktop(QMainWindow):
             return
         if self.setup_panel is not None:
             self.setup_panel.shutdown()
+        try:
+            from .setup.service import stop_managed_local_service
+            stop_managed_local_service()
+        except Exception:
+            pass
         self._poll_timer.stop()
         event.accept()
 

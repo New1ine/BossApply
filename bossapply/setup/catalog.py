@@ -58,6 +58,248 @@ def candidate(name):
     return copy.deepcopy(next((item for item in CANDIDATES if item['name'] == name), None))
 
 
+# Exact official Ollama Go templates & parameters for domestic GGUF import
+# (fetched from registry.ollama.ai manifests so think/tool/chatml behavior matches).
+_QWEN3_THINK_TEMPLATE = """
+{{- $lastUserIdx := -1 -}}
+{{- range $idx, $msg := .Messages -}}
+{{- if eq $msg.Role "user" }}{{ $lastUserIdx = $idx }}{{ end -}}
+{{- end }}
+{{- if or .System .Tools }}<|im_start|>system
+{{ if .System }}
+{{ .System }}
+{{- end }}
+{{- if .Tools }}
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{{- range .Tools }}
+{"type": "function", "function": {{ .Function }}}
+{{- end }}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+{{- end -}}
+<|im_end|>
+{{ end }}
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}
+{{- if and $.IsThinkSet (eq $i $lastUserIdx) }}
+   {{- if $.Think -}}
+      {{- " "}}/think
+   {{- else -}}
+      {{- " "}}/no_think
+   {{- end -}}
+{{- end }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ if (and $.IsThinkSet (and .Thinking (or $last (gt $i $lastUserIdx)))) -}}
+<think>{{ .Thinking }}</think>
+{{ end -}}
+{{ if .Content }}{{ .Content }}
+{{- else if .ToolCalls }}<tool_call>
+{{ range .ToolCalls }}{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+{{ end }}</tool_call>
+{{- end }}{{ if not $last }}<|im_end|>
+{{ end }}
+{{- else if eq .Role "tool" }}<|im_start|>user
+<tool_response>
+{{ .Content }}
+</tool_response><|im_end|>
+{{ end }}
+{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant
+{{ if and $.IsThinkSet (not $.Think) -}}
+<think>
+
+</think>
+
+{{ end -}}
+{{ end }}
+{{- end }}"""
+
+_QWEN3_INSTRUCT_TEMPLATE = """{{- $lastUserIdx := -1 -}}
+{{- range $idx, $msg := .Messages -}}
+{{- if eq $msg.Role "user" }}{{ $lastUserIdx = $idx }}{{ end -}}
+{{- end }}
+{{- if or .System .Tools }}<|im_start|>system
+{{ if .System }}{{ .System }}
+
+{{ end }}
+{{- if .Tools }}# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{{- range .Tools }}
+{"type": "function", "function": {{ .Function }}}
+{{- end }}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+{{- end -}}
+<|im_end|>
+{{ end }}
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ if .Content }}{{ .Content }}{{ end }}
+{{- if .ToolCalls }}
+{{- range .ToolCalls }}
+<tool_call>
+{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+</tool_call>
+{{- end }}
+{{- end }}{{ if not $last }}<|im_end|>
+{{ end }}
+{{- else if eq .Role "tool" }}<|im_start|>user
+<tool_response>
+{{ .Content }}
+</tool_response><|im_end|>
+{{ end }}
+{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant
+{{ end }}
+{{- end }}"""
+
+_QWEN25_INSTRUCT_TEMPLATE = """{{- if .Messages }}
+{{- if or .System .Tools }}<|im_start|>system
+{{- if .System }}
+{{ .System }}
+{{- end }}
+{{- if .Tools }}
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{{- range .Tools }}
+{"type": "function", "function": {{ .Function }}}
+{{- end }}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call>
+{{- end }}<|im_end|>
+{{ end }}
+{{- range $i, $_ := .Messages }}
+{{- $last := eq (len (slice $.Messages $i)) 1 -}}
+{{- if eq .Role "user" }}<|im_start|>user
+{{ .Content }}<|im_end|>
+{{ else if eq .Role "assistant" }}<|im_start|>assistant
+{{ if .Content }}{{ .Content }}
+{{- else if .ToolCalls }}<tool_call>
+{{ range .ToolCalls }}{"name": "{{ .Function.Name }}", "arguments": {{ .Function.Arguments }}}
+{{ end }}</tool_call>
+{{- end }}{{ if not $last }}<|im_end|>
+{{ end }}
+{{- else if eq .Role "tool" }}<|im_start|>user
+<tool_response>
+{{ .Content }}
+</tool_response><|im_end|>
+{{ end }}
+{{- if and (ne .Role "assistant") $last }}<|im_start|>assistant
+{{ end }}
+{{- end }}
+{{- else }}
+{{- if .System }}<|im_start|>system
+{{ .System }}<|im_end|>
+{{ end }}{{ if .Prompt }}<|im_start|>user
+{{ .Prompt }}<|im_end|>
+{{ end }}<|im_start|>assistant
+{{ end }}{{ .Response }}{{ if .Response }}<|im_end|>{{ end }}"""
+
+_QWEN3_THINK_PARAMS = {
+    'repeat_penalty': 1,
+    'stop': ['<|im_start|>', '<|im_end|>'],
+    'temperature': 0.6,
+    'top_k': 20,
+    'top_p': 0.95,
+}
+_QWEN3_INSTRUCT_PARAMS = {
+    'repeat_penalty': 1,
+    'stop': ['<|im_start|>', '<|im_end|>'],
+    'temperature': 0.7,
+    'top_k': 20,
+    'top_p': 0.8,
+}
+_QWEN25_SYSTEM = 'You are Qwen, created by Alibaba Cloud. You are a helpful assistant.'
+
+
+def _modelscope_mirror(repo, filename, size, sha256, *, template, parameters=None, system=None):
+    return {
+        'provider': 'ModelScope',
+        'label': '魔搭国内源',
+        'repo': repo,
+        'filename': filename,
+        'url': f'https://modelscope.cn/models/{repo}/resolve/master/{filename}',
+        'size': size,
+        'sha256': sha256,
+        'template': template,
+        'parameters': copy.deepcopy(parameters) if parameters else {},
+        'system': system,
+    }
+
+
+DOMESTIC_MIRRORS = {
+    'qwen3:0.6b-q4_K_M': _modelscope_mirror(
+        'unsloth/Qwen3-0.6B-GGUF', 'Qwen3-0.6B-Q4_K_M.gguf',
+        396705472, 'ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a',
+        template=_QWEN3_THINK_TEMPLATE, parameters=_QWEN3_THINK_PARAMS,
+    ),
+    'qwen3:1.7b-q4_K_M': _modelscope_mirror(
+        'unsloth/Qwen3-1.7B-GGUF', 'Qwen3-1.7B-Q4_K_M.gguf',
+        1107409472, 'b139949c5bd74937ad8ed8c8cf3d9ffb1e99c866c823204dc42c0d91fa181897',
+        template=_QWEN3_THINK_TEMPLATE, parameters=_QWEN3_THINK_PARAMS,
+    ),
+    'qwen3:4b-instruct-2507-q4_K_M': _modelscope_mirror(
+        'unsloth/Qwen3-4B-Instruct-2507-GGUF', 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf',
+        2497281120, '3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597',
+        template=_QWEN3_INSTRUCT_TEMPLATE, parameters=_QWEN3_INSTRUCT_PARAMS,
+    ),
+    'qwen3:8b-q4_K_M': _modelscope_mirror(
+        'Qwen/Qwen3-8B-GGUF', 'Qwen3-8B-Q4_K_M.gguf',
+        5027783488, 'd98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785',
+        template=_QWEN3_THINK_TEMPLATE, parameters=_QWEN3_THINK_PARAMS,
+    ),
+    'qwen2.5:3b-instruct-q4_K_M': _modelscope_mirror(
+        'Qwen/Qwen2.5-3B-Instruct-GGUF', 'qwen2.5-3b-instruct-q4_k_m.gguf',
+        2104932768, '626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d',
+        template=_QWEN25_INSTRUCT_TEMPLATE, system=_QWEN25_SYSTEM,
+    ),
+    'qwen2.5:7b-instruct-q4_K_M': _modelscope_mirror(
+        'bartowski/Qwen2.5-7B-Instruct-GGUF', 'Qwen2.5-7B-Instruct-Q4_K_M.gguf',
+        4683074240, '65b8fcd92af6b4fefa935c625d1ac27ea29dcb6ee14589c55a8f115ceaaa1423',
+        template=_QWEN25_INSTRUCT_TEMPLATE, system=_QWEN25_SYSTEM,
+    ),
+    'qwen3.5:4b-q4_K_M': _modelscope_mirror(
+        'unsloth/Qwen3.5-4B-GGUF', 'Qwen3.5-4B-Q4_K_M.gguf',
+        2740937888, '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4',
+        template=_QWEN3_THINK_TEMPLATE, parameters=_QWEN3_THINK_PARAMS,
+    ),
+}
+
+
+def mirror_source(name):
+    return copy.deepcopy(DOMESTIC_MIRRORS.get(name))
+
+
 def quality_recommendations():
     return [copy.deepcopy(item) for item in CANDIDATES if item['quality']['status'] == 'passed']
 
