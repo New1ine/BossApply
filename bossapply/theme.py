@@ -1276,6 +1276,7 @@ class InfoField(QFrame):
         self._active = bool(active)
         if not self._active and self._editing:
             self.cancel_edit()
+        self.setEnabled(self._active)
         self.setCursor(Qt.PointingHandCursor if self._active else Qt.ArrowCursor)
 
     def is_editing(self) -> bool:
@@ -1549,6 +1550,7 @@ class KeywordRow(QFrame):
         self._active = bool(active)
         if not self._active and self._editing:
             self.finish_edit(commit=False)
+        self.setEnabled(self._active)
         self._render()
 
     def load_config_group(self, enabled: bool, keywords: list[str]):

@@ -186,8 +186,8 @@ def salary_result(filters, card):
         return unknown
     bounds, unit = (daily, '元/天') if match['daily'] else (monthly, 'K')
     minimum, maximum = bounds
-    if minimum is not None and low < Decimal(str(minimum)):
-        return FilterResult('mismatch', f'薪资下限 {low:g}{unit} 低于设定的 {minimum:g}{unit}')
-    if maximum is not None and high > Decimal(str(maximum)):
-        return FilterResult('mismatch', f'薪资上限 {high:g}{unit} 高于设定的 {maximum:g}{unit}')
+    if minimum is not None and high < Decimal(str(minimum)):
+        return FilterResult('mismatch', f'薪资上限 {high:g}{unit} 低于设定的最低 {minimum:g}{unit}')
+    if maximum is not None and low > Decimal(str(maximum)):
+        return FilterResult('mismatch', f'薪资下限 {low:g}{unit} 高于设定的最高 {maximum:g}{unit}')
     return FilterResult('match')

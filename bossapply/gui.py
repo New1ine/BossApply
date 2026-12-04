@@ -1242,6 +1242,7 @@ class Desktop(QMainWindow):
             on_change=self._schedule_autosave,
             on_service_status=self._on_service_status,
         )
+        self.setup_panel.set_controls_enabled(not (self.closing or CONTROLLER.snapshot()['running']))
         self.setup_host_layout.addWidget(self.setup_panel)
         return self.setup_panel
 
@@ -1752,6 +1753,7 @@ class Desktop(QMainWindow):
                 kw_row.set_active(False)
             else:
                 kw_row.set_active(not task_busy)
+        self.expectations_box.setReadOnly(task_busy)
         self.expectations_box.setEnabled(not task_busy)
         self.ai_threshold.setEnabled(not task_busy)
         self.list_screen_cb.setEnabled(not task_busy)
@@ -1759,6 +1761,10 @@ class Desktop(QMainWindow):
             self.fast_apply_cb.setEnabled(False)
         else:
             self._sync_fast_apply_state()
+        self.image_enabled.setEnabled(not task_busy)
+        self.album.setEnabled(not task_busy)
+        self.photo_indices.setEnabled(not task_busy)
+        self.original.setEnabled(not task_busy)
         if self.setup_panel is not None:
             self.setup_panel.set_controls_enabled(not task_busy)
         self._model_label()
@@ -1785,7 +1791,9 @@ class Desktop(QMainWindow):
         self._update_probe_controls()
         self.probe_action_btn.setEnabled(not busy and connected)
         updating_reader = self.device_operation in ('probe_check', *PROBE_ACTIONS)
-        self.reader_menu.setEnabled(not updating_reader)
+        self.reader_menu.setEnabled(not updating_reader and not task_busy)
+        self.adb_change_btn.setEnabled(not busy)
+        self.adb_reset_btn.setEnabled(not busy)
 
     def _start_device_job(self, kind, cfg, status, job, *, silent: bool = False):
         state = CONTROLLER.snapshot()
