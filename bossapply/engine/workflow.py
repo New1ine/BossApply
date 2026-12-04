@@ -466,6 +466,7 @@ class Workflow:
         previous_sample = None
         loading_reported = False
         anchor_missing = False
+        missing_since = None
         for root in self.ui_samples(started + self.timeout, step=step):
             cards = self.job_list_cards(root)
             if cards is not None:
@@ -480,27 +481,42 @@ class Workflow:
                         self._reduce_job_advance()
                         loading_reported = True
                     previous_sample = None
+                    missing_since = None
                     continue
                 if state.retry:
                     raise UiTimeoutError("职位列表加载失败，请在手机上处理网络或重试提示后继续")
             if cards is None or (not cards and not self._job_list_end):
                 previous_sample = None
+                missing_since = None
                 continue
             if previous_view is None and not loading_reported:
                 return cards
-
-            expected = find_anchor(cards, expected_anchor)
-            anchor_missing = expected_anchor is not None and expected is None
-            if anchor_missing:
-                # Loading/rebinding may temporarily remove the target. Do not
-                # issue another gesture while its identity is unconfirmed.
-                previous_sample = None
-                continue
 
             view = self._card_view(cards)
             sample = self._job_list_sample(root, cards, state)
             stable = sample == previous_sample
             previous_sample = sample
+
+            expected = find_anchor(cards, expected_anchor)
+            anchor_missing = expected_anchor is not None and expected is None
+            if anchor_missing:
+                # Loading/rebinding may temporarily remove the target. Wait briefly
+                # for stability; if it still does not reappear but readable unread
+                # cards (or list end) are present, smoothly continue instead of aborting.
+                now = time.monotonic()
+                if missing_since is None:
+                    missing_since = now
+                fallback_ready = (
+                    self._job_list_end
+                    or any(card["complete"] and card["key"] not in self.checkpoint.processed for card in cards)
+                )
+                if stable and fallback_ready and (now - missing_since) >= min(1.5, self.timeout * 0.25):
+                    self._reduce_job_advance()
+                    self.log("原锚点卡片未再出现，已平滑衔接当前列表中的未读职位")
+                    return cards
+                continue
+            missing_since = None
+
             motion = observed_list_motion(previous_cards or (), cards)
             readable_target = expected is not None and expected["complete"]
             new_readable = any(card["complete"] and card["key"] not in self.checkpoint.processed
@@ -535,7 +551,8 @@ class Workflow:
                 raise RuntimeError("未读取到职位列表可用区域，无法安全滑动")
             anchored = find_anchor(cards, pending)
             if pending_unread and anchored is None:
-                raise RuntimeError("滑动后未能确认待检查的职位卡，已停止以避免漏读")
+                pending = None
+                pending_unread = False
             idx = next((i for i, c in enumerate(cards) if c["key"] == self.checkpoint.anchor), None)
             candidates = cards[idx + 1:] + cards[:idx] if idx is not None else cards
             target = next((c for c in candidates if c["complete"] and c["key"] not in self.checkpoint.processed), None)
