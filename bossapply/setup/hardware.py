@@ -12,9 +12,15 @@ import time
 
 
 def run_probe(args):
+    startupinfo = None
+    if sys.platform == 'win32':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startupinfo.wShowWindow = subprocess.SW_HIDE
     result = subprocess.run(args, capture_output=True, text=True, encoding='utf-8', errors='replace',
                             timeout=8, check=True,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                            startupinfo=startupinfo)
     return result.stdout.strip()
 
 

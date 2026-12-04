@@ -285,7 +285,11 @@ class OllamaAnalyzer:
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False, allow_nan=False)},
         ]
         input_bytes = sum(len(message['content'].encode('utf-8')) for message in messages)
-        predict = min(spec['num_predict'], self.config.num_predict)
+        predict = (
+            min(spec['num_predict'], self.config.num_predict)
+            if self.config.think is False
+            else self.config.num_predict
+        )
         if input_bytes + predict + 1024 > self.config.num_ctx:
             raise InputError('完整输入超过保守上下文预算，请增大 num_ctx；不会截断 JD')
         names = self.available_models()
@@ -338,9 +342,8 @@ class OllamaAnalyzer:
         payload = {'model': self.config.model, 'stream': False, 'messages': messages,
                    'format': copy.deepcopy(schema),
                    'options': {'temperature': spec['temperature'], 'num_ctx': self.config.num_ctx,
-                               'num_predict': min(spec['num_predict'], self.config.num_predict)}}
-        if self.config.think is not None:
-            payload['think'] = self.config.think
+                               'num_predict': min(spec['num_predict'], self.config.num_predict)},
+                   'think': False}
         response = self._json_request('POST', '/api/chat', payload, timeout=self.config.timeout)
         if response.get('done') is not True or response.get('done_reason') != 'stop':
             raise ResponseError('列表粗筛生成未正常结束')

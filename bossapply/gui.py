@@ -1821,6 +1821,12 @@ class Desktop(QMainWindow):
         if self.closing or self.device_operation is not None:
             return
         self.detect(silent=True)
+        if self._ai_enabled():
+            try:
+                panel = self._ensure_setup_panel()
+                panel.startup_auto_connect()
+            except (ValueError, RuntimeError):
+                pass
 
     def detect(self, *, silent: bool = False):
         self._clear_drawer_error()

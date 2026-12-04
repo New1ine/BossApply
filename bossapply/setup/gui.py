@@ -34,8 +34,12 @@ from ..theme import (
 )
 
 # 4 curated tiers shown in fixed order; other installed/custom models appear at the tail.
-THINK_TO_LABEL = {False: '关闭', True: '开启', None: '模型默认'}
+THINK_TO_LABEL = {False: '关闭（快，推荐）', True: '开启（仅 JD 精筛，慢）'}
 LABEL_TO_THINK = {v: k for k, v in THINK_TO_LABEL.items()}
+THINK_HINTS = {
+    False: '直接输出评分，单条约数秒（列表粗筛始终关闭思考）。',
+    True: '仅对 JD 详细打分生效，复杂岗位更细致，但单条耗时显著增加（通常慢 5～10 倍）。',
+}
 
 CURATED_MODELS = (
     ('qwen3:1.7b-q4_K_M', '极速', '1.3 GB'),
@@ -344,13 +348,20 @@ class SetupPanel(QWidget):
         think_lbl.setProperty("role", "muted")
         think_row.addWidget(think_lbl)
         self.think = NoWheelComboBox(self.advanced)
-        self.think.addItems(['关闭', '开启', '模型默认'])
-        self.think.setFixedSize(112, HEIGHT_CONTROL)
-        self.think.setCurrentText(THINK_TO_LABEL.get(self._analysis_state.get('think'), '关闭'))
+        self.think.addItems(list(LABEL_TO_THINK))
+        self.think.setMinimumWidth(176)
+        self.think.setFixedHeight(HEIGHT_CONTROL)
+        self.think.setCurrentText(THINK_TO_LABEL.get(self._analysis_state.get('think'), THINK_TO_LABEL[False]))
         think_row.addWidget(self.think)
         think_row.addStretch(1)
         self.controls.append(self.think)
         adv_layout.addLayout(think_row)
+
+        self.think_hint = QLabel(self.advanced)
+        self.think_hint.setProperty("role", "muted")
+        self.think_hint.setWordWrap(True)
+        self._update_think_hint()
+        adv_layout.addWidget(self.think_hint)
 
         self.advanced.hide()
         root.addWidget(self.advanced)
@@ -390,12 +401,17 @@ class SetupPanel(QWidget):
             return
         self.choose(text)
 
+    def _update_think_hint(self):
+        think_val = LABEL_TO_THINK.get(self.think.currentText(), False)
+        self.think_hint.setText(THINK_HINTS.get(think_val, THINK_HINTS[False]))
+
     def _on_param_edit(self, *_):
         if self._suspend_signals:
             return
         self._analysis_state['num_ctx'] = self.fields['num_ctx'].text().strip()
         self._analysis_state['timeout'] = self.fields['timeout'].text().strip()
-        self._analysis_state['think'] = LABEL_TO_THINK[self.think.currentText()]
+        self._analysis_state['think'] = LABEL_TO_THINK.get(self.think.currentText(), False)
+        self._update_think_hint()
         self._notify_change()
         self._schedule_auto_inspect()
 
@@ -448,7 +464,7 @@ class SetupPanel(QWidget):
         cfg['analysis']['base_url'] = self._service_address
         cfg['analysis']['num_ctx'] = self.fields['num_ctx'].text().strip()
         cfg['analysis']['timeout'] = self.fields['timeout'].text().strip()
-        cfg['analysis']['think'] = LABEL_TO_THINK[self.think.currentText()]
+        cfg['analysis']['think'] = LABEL_TO_THINK.get(self.think.currentText(), False)
         cfg['setup'].update(copy.deepcopy(self._setup_state))
 
     def load_settings(self, cfg):
@@ -461,7 +477,8 @@ class SetupPanel(QWidget):
             self._model_name = str(cfg['analysis']['model']).strip()
             for key in ('base_url', 'model', 'num_ctx', 'timeout'):
                 self.fields[key].setText(str(cfg['analysis'][key]))
-            self.think.setCurrentText(THINK_TO_LABEL.get(cfg['analysis']['think'], '关闭'))
+            self.think.setCurrentText(THINK_TO_LABEL.get(cfg['analysis']['think'], THINK_TO_LABEL[False]))
+            self._update_think_hint()
         finally:
             self._suspend_signals = False
         self._dismiss_confirm()
@@ -644,6 +661,32 @@ class SetupPanel(QWidget):
         if needs_check:
             self.inspect(apply=True, silent=True)
 
+    def startup_auto_connect(self):
+        """Silently probe Ollama on app startup; if local Ollama is installed but stopped, try starting it once."""
+        if self._external_locked or (self.worker and self.worker.is_alive()):
+            return
+        if self.service_connected is True:
+            return
+        try:
+            cfg = self.current()
+        except ValueError:
+            return
+        is_local = self._is_local_service()
+        self._apply_when_ready = True
+
+        def task(_records):
+            report = inspect_service(cfg)
+            svc = report.get('service') or {}
+            if not svc.get('connected') and is_local and has_local_ollama():
+                try:
+                    start_existing_local_service(cfg, stopped=self.stopped)
+                    report = inspect_service(cfg)
+                except (ValueError, AnalysisError, OSError, RuntimeError):
+                    pass
+            return report
+
+        self.launch('startup_inspect', task, cfg, silent=True)
+
     def refresh_models(self):
         try:
             cfg = self.current()
@@ -694,7 +737,7 @@ class SetupPanel(QWidget):
             return
         self._dismiss_confirm()
         self.stopped = threading.Event()
-        if kind != 'inspect':
+        if kind not in ('inspect', 'startup_inspect'):
             self._apply_when_ready = False
         self.report = None
         self.report_key = None
@@ -1027,13 +1070,14 @@ class SetupPanel(QWidget):
                     names = svc.get('available_models')
                     if isinstance(names, list) and all(isinstance(name, str) and name.strip() for name in names):
                         self.installed_models = list(dict.fromkeys(names))
-                        if kind == 'inspect':
+                        if kind in ('inspect', 'startup_inspect'):
                             self._auto_mount_installed_model(self.installed_models)
                         self.render_models()
                     self._update_service_indicator()
                     self._update_install_indicator()
                     if value.get('status') == 'service_error':
-                        self.show('连接失败：请确认 Ollama 已启动', detail=report_text(value), is_error=True)
+                        if kind != 'startup_inspect':
+                            self.show('连接失败：请确认 Ollama 已启动', detail=report_text(value), is_error=True)
                     else:
                         self.show('检测完成', detail=report_text(value))
                     if self._apply_when_ready and value.get('ready'):

@@ -811,6 +811,7 @@ def stop_managed_local_service() -> bool:
             ['taskkill', '/PID', str(pid), '/T', '/F'],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=5,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            startupinfo=_hidden_startupinfo(),
         )
     else:
         try:
@@ -828,6 +829,7 @@ def _stop_managed_local_pid(pid_file: Path, stop_script: Path) -> None:
             ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(stop_script)],
             capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            startupinfo=_hidden_startupinfo(),
         )
         return
     stop_managed_local_service()
@@ -879,6 +881,15 @@ def _probe_config_for_startup(config: dict) -> dict:
     return cloned
 
 
+def _hidden_startupinfo():
+    if sys.platform != 'win32':
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = subprocess.SW_HIDE
+    return info
+
+
 def _launch_local_ollama_direct(exe: Path, *, portable: bool, env: dict[str, str]):
     """Spawn ollama.exe serve directly without PowerShell/WMI, detached with log redirection."""
     launch_env = env.copy()
@@ -920,9 +931,11 @@ def _launch_local_ollama_direct(exe: Path, *, portable: bool, env: dict[str, str
 
     creationflags = 0
     if sys.platform == 'win32':
+        # Do not combine DETACHED_PROCESS with CREATE_NO_WINDOW on Windows:
+        # they are mutually exclusive and DETACHED_PROCESS causes Ollama's
+        # child runner/GPU-probe processes to spawn visible console windows.
         creationflags = (
             getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            | getattr(subprocess, 'DETACHED_PROCESS', 0)
             | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
         )
 
@@ -935,6 +948,7 @@ def _launch_local_ollama_direct(exe: Path, *, portable: bool, env: dict[str, str
             stderr=stderr_target,
             close_fds=True,
             creationflags=creationflags,
+            startupinfo=_hidden_startupinfo(),
         )
     finally:
         if stdout_file is not None:
@@ -983,6 +997,7 @@ def start_existing_local_service(config, *, stopped=None, wait_timeout: float | 
             ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
             env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=20,
             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            startupinfo=_hidden_startupinfo(),
         )
         if result.returncode:
             raise ValueError('本机服务未能启动，请检查端口或 local-ai/Ollama/logs；未下载模型')

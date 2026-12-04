@@ -93,17 +93,27 @@ if not exist "%STAGING_DIR%\BossApply\BossApply.exe" (
     >&2 echo Build output %STAGING_DIR%\BossApply\BossApply.exe is missing.
     exit /b 1
 )
-if exist "dist\BossApply" rmdir /S /Q "dist\BossApply"
-xcopy /E /I /Y /Q "%STAGING_DIR%\BossApply" "dist\BossApply" >nul
+mkdir "%STAGING_DIR%\BossApply\local-ai\Ollama" 2>nul
+mkdir "%STAGING_DIR%\BossApply\local-ai\OllamaModels" 2>nul
+copy /Y "local-ai\README.md" "%STAGING_DIR%\BossApply\local-ai\README.md" >nul
+copy /Y "local-ai\layout.json" "%STAGING_DIR%\BossApply\local-ai\layout.json" >nul
+copy /Y "local-ai\Ollama\Start-Ollama.ps1" "%STAGING_DIR%\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
+copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "%STAGING_DIR%\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
+if exist "dist\BossApply-Windows.zip" del /F /Q "dist\BossApply-Windows.zip"
+python.exe -I -c "import shutil; shutil.make_archive('dist/BossApply-Windows', 'zip', 'build/release-windows', 'BossApply')"
+if errorlevel 1 exit /b 1
+if not exist "dist\BossApply\." mkdir "dist\BossApply"
+if exist "dist\BossApply\_internal" rmdir /S /Q "dist\BossApply\_internal"
+if exist "dist\BossApply\BossApply.exe" del /F /Q "dist\BossApply\BossApply.exe"
+xcopy /E /I /Y /Q "%STAGING_DIR%\BossApply\_internal" "dist\BossApply\_internal" >nul
+if errorlevel 1 exit /b 1
+copy /Y "%STAGING_DIR%\BossApply\BossApply.exe" "dist\BossApply\BossApply.exe" >nul
 if errorlevel 1 exit /b 1
 mkdir "dist\BossApply\local-ai\Ollama" 2>nul
 mkdir "dist\BossApply\local-ai\OllamaModels" 2>nul
-copy /Y "local-ai\README.md" "dist\BossApply\local-ai\README.md" >nul
-copy /Y "local-ai\layout.json" "dist\BossApply\local-ai\layout.json" >nul
-copy /Y "local-ai\Ollama\Start-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
-copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
-if exist "dist\BossApply-Windows.zip" del /F /Q "dist\BossApply-Windows.zip"
-python.exe -I -c "import shutil; shutil.make_archive('dist/BossApply-Windows', 'zip', 'dist', 'BossApply')"
-if errorlevel 1 exit /b 1
-echo Build finished: dist\BossApply\ and dist\BossApply-Windows.zip
+if not exist "dist\BossApply\local-ai\README.md" copy /Y "local-ai\README.md" "dist\BossApply\local-ai\README.md" >nul
+if not exist "dist\BossApply\local-ai\layout.json" copy /Y "local-ai\layout.json" "dist\BossApply\local-ai\layout.json" >nul
+if not exist "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" copy /Y "local-ai\Ollama\Start-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Start-Ollama.ps1" >nul
+if not exist "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" copy /Y "local-ai\Ollama\Stop-Ollama.ps1" "dist\BossApply\local-ai\Ollama\Stop-Ollama.ps1" >nul
+echo Build finished: dist\BossApply\ (local-ai preserved) and dist\BossApply-Windows.zip
 exit /b 0
