@@ -333,12 +333,21 @@ class JobDetailCollector:
             # Refresh and verify the requested card before the only permitted tap.
             if open_detail:
                 current = None
+                missing_since = None
                 for root in self.workflow.ui_samples(deadline, dismiss_reminders=False, step="job_list"):
                     cards = self.workflow.job_list_cards(root)
                     if cards is not None:
                         current = next((item for item in cards if item["key"] == key and item["complete"]), None)
                         if current is not None:
                             break
+                        if cards:
+                            now = time.monotonic()
+                            if missing_since is None:
+                                missing_since = now
+                            elif now - missing_since >= min(3.0, timeout * 0.25):
+                                break
+                    else:
+                        missing_since = None
                 if current is None:
                     raise UiTimeoutError("未确认当前列表中的目标职位")
                 self.workflow.open_job(current, deadline=deadline, dismiss_reminders=False)

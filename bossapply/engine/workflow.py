@@ -952,7 +952,8 @@ class Workflow:
                     if now - changed_at < COMPONENT_UNCHANGED_WINDOW:
                         continue
                 if checked_changed_list:
-                    raise RuntimeError("返回后的职位列表已变化，无法确认原职位位置")
+                    self.log("返回后职位列表已变化，已按当前列表重新衔接")
+                    return cards
                 checked_changed_list = True
                 continue
             checked_changed_list = False
