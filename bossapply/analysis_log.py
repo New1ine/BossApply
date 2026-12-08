@@ -122,6 +122,8 @@ def readable_event(kind, value):
     if kind in ('analysis_before_delivery', 'result', 'trial_result'):
         if 'reverse_excluded' in value:
             return f"初筛跳过：{_card_title(value.get('card'))}｜{value['reverse_excluded']}"
+        if 'already_contacted' in value:
+            return f"已沟通跳过：{_card_title(value.get('card'))}｜按钮为 {value['already_contacted']}"
         if 'error' in value:
             title = _card_title(value.get('card')) or (value.get('job') or {}).get('title', '')
             err = value['error']

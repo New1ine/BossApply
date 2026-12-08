@@ -1,9 +1,11 @@
 """安卓 UI XML 的轻量查询与职位卡片解析。"""
 import re
+import unicodedata
 
 
 _BOUNDS = re.compile(r"\[([0-9]{1,10}),([0-9]{1,10})\]\[([0-9]{1,10}),([0-9]{1,10})\]")
 _TITLE_BADGE_TOKENS = re.compile(r"(?:\s+(?:&@|@%|&%|@#|\$@|%@|#@))+(?=\s|$)")
+_CARD_CONTACTED_LABELS = ("继续沟通", "已沟通")
 
 
 def clean_job_title(text):
@@ -151,6 +153,7 @@ def list_cards(root):
         texts = [title]
         salary = ""
         requirements = []
+        contact_status = ""
         for child in parent.iter("node"):
             child_id = node_id(child)
             if child_id == "tv_salary_statue" and not salary:
@@ -160,13 +163,20 @@ def list_cards(root):
                     label for tag in child.iterfind(".//node")
                     if (label := (tag.get("text") or tag.get("content-desc", "")).strip())
                 )
+            if not contact_status and child_id not in ("tv_position_name", "tv_company_name", "tv_salary_statue"):
+                for raw in (child.get("text"), child.get("content-desc")):
+                    normalized = unicodedata.normalize("NFKC", raw or "").strip()
+                    if normalized in _CARD_CONTACTED_LABELS:
+                        contact_status = normalized
+                        break
             if child is not node and (text := child.get("text")):
                 texts.append(text)
             if description := child.get("content-desc"):
                 texts.append(description)
         card = {
             "key": key, "title": title, "company": company, "bounds": bounds, "texts": texts,
-            "salary": salary, "requirements": requirements, **visibility,
+            "salary": salary, "requirements": requirements, "contact_status": contact_status,
+            **visibility,
         }
         previous = cards.get(key)
         if previous is not None:

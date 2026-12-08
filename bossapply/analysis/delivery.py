@@ -23,6 +23,7 @@ class AiDeliveryRunner(AnalysisRunner):
         if not (self.config['ai']['enabled'] and self.config['ai']['auto_apply']):
             raise ValueError('AI 自动投递未开启')
         self.workflow.progress = progress
+        self.collector.skip_contacted = True
 
     def _has_budget(self):
         return self.checkpoint.used < self.config['run']['limit']
@@ -31,6 +32,9 @@ class AiDeliveryRunner(AnalysisRunner):
         return read.status == 'complete' and read.return_status == 'not_requested'
 
     def _can_direct_apply(self):
+        return True
+
+    def _skip_contacted_jobs(self):
         return True
 
     def _direct_apply(self, card, screen_result):
@@ -144,7 +148,7 @@ class AiDeliveryRunner(AnalysisRunner):
                 partial = self.collector.collect(card, open_detail=False, return_to_list=True)
                 self.records.write('resume_recovery', partial.to_dict())
                 check_stop(self.stopped)
-                if partial.return_status != 'complete':
+                if partial.return_status != 'complete' or partial.reason in ('already_contacted', 'greeting_unavailable'):
                     return partial
         read = self.collector.collect(card, return_to_list=False)
         self.state['pending']['read'] = read
@@ -169,7 +173,9 @@ class AiDeliveryRunner(AnalysisRunner):
         if result is True:
             self.log(f"  → 投递成功（{self.checkpoint.success}/{limit}）")
         elif result is False:
-            self.log("  → 跳过投递（该职位不可立即沟通或已沟通过）")
+            label = getattr(self.workflow, '_last_skip_button', '')
+            detail = f"按钮为「{label}」，非立即沟通" if label else "该职位不可立即沟通或已沟通过"
+            self.log(f"  → 跳过投递（{detail}）")
         else:
             self.log("  → 招呼结果待确认（超时未确认进入聊天页）")
 

@@ -13,7 +13,9 @@ from .job_filters import KEYWORD_SCOPES, matching_keyword, keyword_skip_reason, 
 
 
 BOSS_PACKAGE = "com.hpbr.bosszhipin"
-DETAIL_BUTTONS = ("btn_chat", "btn_youxuan")
+DETAIL_BUTTONS = ("btn_chat", "btn_youxuan", "btn_continue_chat")
+GREETING_LABEL = "立即沟通"
+CONTACTED_LABELS = ("继续沟通", "已沟通")
 CHAT_INPUT = "editText_with_scrollbar"
 IMAGE_WAIT_LOG_INTERVAL = 5
 MAX_RECOVERY_BACKS = 6
@@ -130,6 +132,20 @@ def _confirmation_label_matches(button):
                 yield match
 
 
+def button_labels(node):
+    labels = []
+    for child in node.iter("node"):
+        for attribute in ("text", "content-desc"):
+            label = unicodedata.normalize("NFKC", child.get(attribute, "")).strip()
+            if label and label not in labels:
+                labels.append(label)
+    return labels
+
+
+def _is_contacted_label(label):
+    return label in CONTACTED_LABELS or label.startswith(CONTACTED_LABELS)
+
+
 class _StableTarget:
     """Require a matching target in successive current component snapshots."""
 
@@ -175,6 +191,7 @@ class Workflow:
         self._quota_target = _StableTarget() if self._component_mode else None
         self._attachment_point = None
         self._verified_detail_skip = False
+        self._last_skip_button = ""
         self._phase_times = {}
         self._adb_times = {}
         self._ui_times = {}
@@ -205,7 +222,7 @@ class Workflow:
             return "聊天页"
         buttons = self.detail_buttons(root)
         if buttons:
-            btn_texts = [t for node in buttons if (t := (node.get("text") or "").strip())]
+            btn_texts = [t for node in buttons for t in button_labels(node)]
             suffix = f"（按钮：{'/'.join(dict.fromkeys(btn_texts))}）" if btn_texts else ""
             return f"职位详情页{suffix}"
         if any(query(root, id=item) is not None for item in MEDIA_IDS):
@@ -432,6 +449,18 @@ class Workflow:
     @staticmethod
     def detail_buttons(root):
         buttons = [node for id in DETAIL_BUTTONS for node in queries(root, id)]
+        bar = query(root, id="bottom_action_view")
+        if bar is not None:
+            covered = {child for existing in buttons for child in existing.iter("node")}
+            for node in bar.iter("node"):
+                if node is bar or node in covered or node.get("clickable") != "true" or rect(node) is None:
+                    continue
+                if any( existing in set(node.iter("node")) for existing in buttons ):
+                    continue
+                labels = button_labels(node)
+                if GREETING_LABEL in labels or any(_is_contacted_label(label) for label in labels):
+                    buttons.append(node)
+                    covered.update(node.iter("node"))
         if not buttons:
             return buttons
         lst = query(root, id="rv_list")
@@ -441,8 +470,57 @@ class Workflow:
         return buttons
 
     @classmethod
+    def inspect_detail_communication(cls, root):
+        """Return (state, label, button, verified_detail, from_button).
+
+        States:
+        - 'contacted': explicit '继续沟通' / '已沟通' detected -> must skip, never greet.
+        - 'greet': enabled '立即沟通' button confirmed and no contacted status present.
+        - 'unavailable': detail communication button carries another non-greeting label.
+        - 'pending': detail communication controls not yet loaded or still disabled.
+        """
+        buttons = cls.detail_buttons(root)
+        candidate = None
+        pending_greeting = False
+        other_labels = []
+        for node in buttons:
+            labels = button_labels(node)
+            for label in labels:
+                if _is_contacted_label(label):
+                    return ("contacted", label, None, True, True)
+            if GREETING_LABEL in labels:
+                if node.get("enabled") != "false":
+                    if candidate is None:
+                        candidate = node
+                else:
+                    pending_greeting = True
+                continue
+            other_labels.extend(label for label in labels if label not in other_labels)
+        if candidate is not None:
+            return ("greet", GREETING_LABEL, candidate, True, True)
+        if pending_greeting:
+            return ("pending", "", None, True, True)
+        if other_labels:
+            return ("unavailable", other_labels[0], None, True, True)
+
+        # 列表尚未消失时，不用列表卡片里的文字判定详情页沟通状态；详情页本身的 rv_list 之外（如底部栏）仍需检查。
+        lst = query(root, id="rv_list")
+        list_nodes = set(lst.iter("node")) if lst is not None else set()
+        has_detail_bar = query(root, id="bottom_action_view") is not None
+        for node in root.iter("node"):
+            if node in list_nodes or rect(node) is None:
+                continue
+            for attribute in ("text", "content-desc"):
+                value = unicodedata.normalize("NFKC", node.get(attribute, "")).strip()
+                if value in CONTACTED_LABELS:
+                    return ("contacted", value, None, bool(buttons) or has_detail_bar, False)
+        return ("pending", "", None, False, False)
+
+    @classmethod
     def job_list_cards(cls, root):
-        if query(root, id=CHAT_INPUT) is not None or cls.detail_buttons(root):
+        if (query(root, id=CHAT_INPUT) is not None
+                or cls.detail_buttons(root)
+                or query(root, id="bottom_action_view") is not None):
             return None
         if query(root, id="rv_list") is None:
             return None
@@ -602,44 +680,31 @@ class Workflow:
         self._adb_call("tap", (x1 + x2) // 2, (y1 + y2) // 2, transition=True)
 
     def greeting_button(self, *, verify=None):
-        """仅识别职位详情页中可用的沟通按钮。"""
+        """仅识别职位详情页中可用的「立即沟通」按钮；显示「继续沟通」等状态时直接跳过。"""
         self._verified_detail_skip = False
+        self._last_skip_button = ""
         stable = self._new_stable_target() if self._component_mode else None
         for root in self.ui_samples(time.monotonic() + self.timeout, step="job_detail",
                                     dismiss_reminders=verify is None):
             if verify is not None:
                 verify(root)
-            labels = []
-            buttons = self.detail_buttons(root)
-            candidate = None
-            for node in buttons:
-                if query(node, text="立即沟通") is not None:
-                    if node.get("enabled") != "false":
-                        candidate = node
-                        break
+            state, label, candidate, verified_detail, from_button = self.inspect_detail_communication(root)
+            if state == "greet":
+                if stable is not None:
+                    if stable.matches(candidate, root):
+                        return candidate
                     continue
-                label = node.get("text", "").strip()
-                if label:
-                    labels.append(label)
-            if stable is not None:
-                if stable.matches(candidate, root):
-                    return candidate
-            elif candidate is not None:
                 return candidate
-            if candidate is not None:
-                continue
-            if labels:
-                self._verified_detail_skip = query(root, id=CHAT_INPUT) is None
-                self.log(f"跳过职位：按钮为 {labels[0]}")
+            if stable is not None:
+                stable.matches(None, root)
+            if state in ("contacted", "unavailable"):
+                self._verified_detail_skip = verified_detail and query(root, id=CHAT_INPUT) is None
+                self._last_skip_button = label
+                if from_button:
+                    self.log(f"跳过职位：按钮为 {label}")
+                else:
+                    self.log(f"跳过职位：{label}")
                 return None
-
-            # 列表尚未消失时，不用列表里的文字判定职位状态。
-            if query(root, id="rv_list") is None:
-                for status in ("继续沟通", "已沟通"):
-                    if query(root, text=status) is not None:
-                        self._verified_detail_skip = bool(buttons) and query(root, id=CHAT_INPUT) is None
-                        self.log(f"跳过职位：{status}")
-                        return None
         self.log(f"跳过职位：等待 {self.timeout:g} 秒仍未检测到可用的立即沟通按钮")
         return None
 
@@ -960,7 +1025,7 @@ class Workflow:
             changed_view = None
             previous_sample = None
             in_chat = query(root, id=CHAT_INPUT) is not None
-            in_details = bool(self.detail_buttons(root))
+            in_details = bool(self.detail_buttons(root)) or query(root, id="bottom_action_view") is not None
             if self._component_mode:
                 if in_chat:
                     page = "chat"
@@ -1021,6 +1086,14 @@ class Workflow:
 
     def _greet(self, card, button, *, guard=nullcontext):
         if button is None:
+            self.log("已跳过：" + card["title"])
+            return False
+        labels = button_labels(button)
+        if any(_is_contacted_label(label) for label in labels) or GREETING_LABEL not in labels:
+            skip_label = next((label for label in labels if _is_contacted_label(label)),
+                              labels[0] if labels else "非立即沟通")
+            self._last_skip_button = skip_label
+            self.log(f"跳过职位：按钮为 {skip_label}")
             self.log("已跳过：" + card["title"])
             return False
 
@@ -1128,6 +1201,10 @@ class Workflow:
                 reason = self.filter_skip_reason(card)
             if reason is not None:
                 self.log(f"已跳过：{card['title']}（{reason}）")
+                self.record_card(card, False)
+                continue
+            if contact_status := card.get("contact_status"):
+                self.log(f"已跳过：{card['title']}（按钮为 {contact_status}）")
                 self.record_card(card, False)
                 continue
 

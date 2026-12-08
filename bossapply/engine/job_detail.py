@@ -14,7 +14,7 @@ import uuid
 from .adb_client import AdbTimeoutError
 from .list_state import job_list_state
 from .uixml import clean_job_title, node_id, query, rect
-from .workflow import CHAT_INPUT, UiTimeoutError
+from .workflow import CHAT_INPUT, DETAIL_BUTTONS, UiTimeoutError, Workflow
 
 
 class ReadStatus(str, Enum):
@@ -62,6 +62,7 @@ class JobDetailResult:
     elapsed_s: float = 0
     return_status: str = "not_requested"
     return_reason: str = ""
+    contact_status: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -152,6 +153,8 @@ class DetailSnapshot:
     body_bounds: list[tuple] = field(default_factory=list)
     identity_ambiguous: bool = False
     raw_title: str = ""
+    comm_state: str = ""
+    comm_label: str = ""
 
 
 def parse_detail(root):
@@ -194,10 +197,13 @@ def parse_detail(root):
         container = parents.get(container)
     viewport = rect(container) if container is not None else rect(root)
     # The fixed communication bar must never be part of the readable viewport.
-    buttons = [node for node in nodes if node_id(node) in ("btn_chat", "btn_youxuan")]
-    if viewport and buttons:
-        bottom = min(rect(node)[1] for node in buttons)
-        viewport = (*viewport[:3], min(viewport[3], bottom))
+    buttons = [node for node in nodes if node_id(node) in DETAIL_BUTTONS]
+    bar = next((node for node in nodes if node_id(node) == "bottom_action_view"), None)
+    footer_tops = [rect(node)[1] for node in buttons]
+    if bar is not None:
+        footer_tops.append(rect(bar)[1])
+    if viewport and footer_tops:
+        viewport = (*viewport[:3], min(viewport[3], min(footer_tops)))
     scope = list(container.iter("node")) if container is not None else list(root.iter("node"))
     index = {node: i for i, node in enumerate(scope)}
     heading = next((node for node in headings if node in index), None)
@@ -235,6 +241,7 @@ def parse_detail(root):
     tail_visible = bool(content and viewport[1] < max(rect(node)[3] for node, _ in content) < viewport[3])
     horizontal = [text for node, text in content
                   if not viewport[0] <= rect(node)[0] < rect(node)[2] <= viewport[2]]
+    comm_state, comm_label, _, _, _ = Workflow.inspect_detail_communication(root)
     return DetailSnapshot(
         titles[0] if titles else "", companies[0] if companies else "", salaries[0] if salaries else "",
         tags, blocks, heading is not None and _inside(rect(heading), viewport),
@@ -243,7 +250,7 @@ def parse_detail(root):
         head_visible, tail_visible, horizontal,
         [text for node, text in selected if not _overlaps(rect(node), viewport)], loading,
         viewport, container is not None, root.get("window-id"), [rect(node) for node, _ in content],
-        len(titles) > 1, raw_titles[0] if raw_titles else "",
+        len(titles) > 1, raw_titles[0] if raw_titles else "", comm_state, comm_label,
     )
 
 
@@ -277,6 +284,7 @@ class JobDetailCollector:
     def __init__(self, workflow):
         self.workflow = workflow
         self.adb = workflow.adb
+        self.skip_contacted = False
 
     def _step_budget(self):
         return self.COMPONENT_STEP_BUDGET if self.workflow._component_mode else self.COMMAND_STEP_BUDGET
@@ -390,6 +398,12 @@ class JobDetailCollector:
                         setattr(result, name, FieldRead(value, ReadStatus.COMPLETE, "detail"))
                 previous_snapshot = result.snapshots[-1] if result.snapshots else None
                 result.snapshots.append(asdict(snapshot))
+                if self.skip_contacted and snapshot.comm_state in ("contacted", "unavailable"):
+                    result.contact_status = snapshot.comm_label or snapshot.comm_state
+                    result.reason = (
+                        "already_contacted" if snapshot.comm_state == "contacted" else "greeting_unavailable"
+                    )
+                    break
                 pending_horizontal.update(snapshot.horizontal_clipped)
                 pending_horizontal.difference_update(text for text in snapshot.blocks
                                                      if text not in snapshot.horizontal_clipped)

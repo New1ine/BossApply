@@ -274,6 +274,9 @@ class AnalysisRunner:
     def _can_direct_apply(self):
         return False
 
+    def _skip_contacted_jobs(self):
+        return False
+
     def _direct_apply(self, card, screen_result):
         raise RuntimeError('当前模式不允许列表直接投递')
 
@@ -381,6 +384,10 @@ class AnalysisRunner:
                     self.log(f"  → 跳过（{reason}）")
                     self._finish(card, 'skip', {'card': card['key'], 'reverse_excluded': reason})
                     continue
+                if self._skip_contacted_jobs() and (contact_status := card.get('contact_status')):
+                    self.log(f"  → 跳过（列表显示「{contact_status}」，已沟通过）")
+                    self._finish(card, 'skip', {'card': card['key'], 'already_contacted': contact_status})
+                    continue
                 if (self.config['ai'].get('list_screening') and 'job' not in pending
                         and 'list_screen' not in pending):
                     try:
@@ -427,6 +434,16 @@ class AnalysisRunner:
                                 raise
                             except (OSError, RuntimeError):
                                 pass
+                        if read.reason in ('already_contacted', 'greeting_unavailable'):
+                            label = read.contact_status or (
+                                '继续沟通' if read.reason == 'already_contacted' else '非立即沟通'
+                            )
+                            self.log(f"  → 跳过（按钮为「{label}」，非立即沟通）")
+                            self._finish(card, 'skip', {'card': card['key'], 'already_contacted': label,
+                                                        'reason': read.reason, 'return_status': read.return_status})
+                            if not returned:
+                                raise RuntimeError(f'跳过已沟通职位（{label}）后未确认返回列表，已暂停')
+                            continue
                         self.log(f"  → 读取详情失败（{read.reason}），已跳过")
                         self._finish(card, 'failure', {'card': card['key'], 'error': 'jd_read_failed',
                                                         'reason': read.reason, 'return_status': read.return_status})
