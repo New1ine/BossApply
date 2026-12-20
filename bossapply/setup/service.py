@@ -898,7 +898,9 @@ def _launch_local_ollama_direct(exe: Path, *, portable: bool, env: dict[str, str
     launch_env.setdefault('OLLAMA_MAX_LOADED_MODELS', '1')
     launch_env.setdefault('OLLAMA_NUM_PARALLEL', '1')
     launch_env.setdefault('OLLAMA_KEEP_ALIVE', '5m')
-    launch_env.setdefault('OLLAMA_CONTEXT_LENGTH', '16384')
+    launch_env.setdefault('OLLAMA_CONTEXT_LENGTH', '12288')
+    launch_env.setdefault('OLLAMA_FLASH_ATTENTION', '1')
+    launch_env.setdefault('OLLAMA_KV_CACHE_TYPE', 'q8_0')
 
     stdout_target = subprocess.DEVNULL
     stderr_target = subprocess.DEVNULL

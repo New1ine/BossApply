@@ -47,7 +47,7 @@ class OllamaConfig:
     connect_timeout: float = 3
     timeout: float = 120
     check_timeout: float = 5
-    num_ctx: int = 16384
+    num_ctx: int = 12288
     num_predict: int = 4096
     think: bool | None = False
     max_response_bytes: int = 1048576
@@ -231,10 +231,11 @@ class OllamaAnalyzer:
             {'role': 'system', 'content': SYSTEM_PROMPT + json.dumps(ANALYSIS_SCHEMA, ensure_ascii=False)},
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False, allow_nan=False)},
         ]
-        # Conservative UTF-8 byte budget rather than silently trimming a JD.
+        # Conservative character-based token budget (1 char ~= 1 token upper bound)
+        # rather than UTF-8 bytes, which overcount Chinese text by ~3x, without silently trimming a JD.
         # Actual context support still depends on the user's selected model.
-        input_bytes = sum(len(message['content'].encode('utf-8')) for message in messages)
-        if input_bytes + self.config.num_predict + 1024 > self.config.num_ctx:
+        input_tokens_est = sum(len(message['content']) for message in messages)
+        if input_tokens_est + self.config.num_predict + 1024 > self.config.num_ctx:
             raise InputError('完整输入超过保守上下文预算，请增大 num_ctx；不会截断 JD')
         names = self.available_models()
         if not any(_model_key(name) == _model_key(self.config.model) for name in names):
@@ -284,13 +285,13 @@ class OllamaAnalyzer:
             {'role': 'system', 'content': spec['system_prompt']},
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False, allow_nan=False)},
         ]
-        input_bytes = sum(len(message['content'].encode('utf-8')) for message in messages)
+        input_tokens_est = sum(len(message['content']) for message in messages)
         predict = (
             min(spec['num_predict'], self.config.num_predict)
             if self.config.think is False
             else self.config.num_predict
         )
-        if input_bytes + predict + 1024 > self.config.num_ctx:
+        if input_tokens_est + predict + 1024 > self.config.num_ctx:
             raise InputError('完整输入超过保守上下文预算，请增大 num_ctx；不会截断 JD')
         names = self.available_models()
         if not any(_model_key(name) == _model_key(self.config.model) for name in names):

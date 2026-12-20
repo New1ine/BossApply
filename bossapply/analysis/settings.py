@@ -7,7 +7,7 @@ from ..job_rules import _bool, _number, _text, JobRuleSettings
 
 DEFAULT_ANALYSIS = {'base_url': 'http://127.0.0.1:11434', 'model': '', 'check_limit': 20,
                     'connect_timeout': 3, 'check_timeout': 5, 'timeout': 180,
-                    'num_ctx': 32768, 'num_predict': 4096, 'think': False,
+                    'num_ctx': 12288, 'num_predict': 4096, 'think': False,
                     'max_response_bytes': 1048576}
 
 _HARD_PATTERNS = (
