@@ -85,6 +85,9 @@ $settings = @{
     OLLAMA_NUM_PARALLEL = '1'
     OLLAMA_KEEP_ALIVE = '5m'
     OLLAMA_CONTEXT_LENGTH = '16384'
+    OLLAMA_FLASH_ATTENTION = '1'
+    OLLAMA_KV_CACHE_TYPE = 'q8_0'
+    LLAMA_ARG_CACHE_RAM = '512'
     NO_PROXY = $noProxyValue
 }
 if ($proxy.http) {

@@ -901,6 +901,10 @@ def _launch_local_ollama_direct(exe: Path, *, portable: bool, env: dict[str, str
     launch_env.setdefault('OLLAMA_CONTEXT_LENGTH', '12288')
     launch_env.setdefault('OLLAMA_FLASH_ATTENTION', '1')
     launch_env.setdefault('OLLAMA_KV_CACHE_TYPE', 'q8_0')
+    # Cap llama-server host-RAM prompt cache (defaults to 8192 MiB) so stateless
+    # per-job scans cannot accumulate gigabytes of stale KV snapshots while still
+    # keeping enough headroom for the active list_screen + score_jd prefixes.
+    launch_env.setdefault('LLAMA_ARG_CACHE_RAM', '512')
 
     stdout_target = subprocess.DEVNULL
     stderr_target = subprocess.DEVNULL

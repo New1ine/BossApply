@@ -278,9 +278,12 @@ class OllamaAnalyzer:
             'requirements': [str(item) for item in (job.get('requirements') or [])][:30],
             'jd': str(job.get('jd') or ''),
         }
-        data = {'expectations': expectations_text, 'job': job_payload}
+        # Place static fields (expectations, rules) before per-job payload so
+        # llama-server prefix KV cache reuses the full shared prompt prefix.
+        data = {'expectations': expectations_text}
         if rules:
             data['rules'] = [{key: rule[key] for key in ('id', 'category', 'description')} for rule in rules]
+        data['job'] = job_payload
         messages = [
             {'role': 'system', 'content': spec['system_prompt']},
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False, allow_nan=False)},
@@ -328,11 +331,15 @@ class OllamaAnalyzer:
             'title': str(card.get('title') or ''),
             'requirements': [str(item) for item in (card.get('requirements') or [])][:20],
         }
-        data = {'card': summary}
-        if str(expectations or '').strip():
-            data['expectations'] = str(expectations).strip()
+        # Place static fields (expectations, rules) before per-card summary so
+        # llama-server prefix KV cache reuses the full shared prompt prefix.
+        data = {}
+        expectations_text = str(expectations or '').strip()
+        if expectations_text:
+            data['expectations'] = expectations_text
         if rules:
             data['rules'] = [{key: rule[key] for key in ('id', 'category', 'description')} for rule in rules]
+        data['card'] = summary
         messages = [
             {'role': 'system', 'content': spec['system_prompt']},
             {'role': 'user', 'content': json.dumps(data, ensure_ascii=False, allow_nan=False)},
